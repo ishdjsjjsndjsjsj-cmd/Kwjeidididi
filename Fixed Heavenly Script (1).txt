@@ -1,0 +1,4081 @@
+--==================================================
+-- W3MBU CREATION FOR HEAVENLY
+-- GOD COMMAND SYSTEM (PRIVATE, ALWAYS ON) + COMMAND PANEL
+--==================================================
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local TextChatService = game:GetService("TextChatService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local LocalPlayer = Players.LocalPlayer
+
+local ABSOLUTE_OWNER = "kyutaro_m1yamura"
+
+-- owners (lowercase usernames)
+local OWNERS = {
+	["kyutaro_m1yamura"] = true,
+	["pandaksicess7162"] = true,
+	["blueitim0"] = true,
+}
+
+local function isAbsoluteOwner(plr)
+	return plr ~= nil and tostring(plr.Name):lower() == ABSOLUTE_OWNER
+end
+
+local function isOwnerAccount(plr)
+	return plr ~= nil and (isAbsoluteOwner(plr) or OWNERS[tostring(plr.Name):lower()] == true)
+end
+
+local ORBIT_SPEED = 100 -- spiral orbit speed (degrees per second)
+local ORBIT_RADIUS = 24 -- wider spiral radius so normal players struggle to hit you
+local MIN_ORBIT_RADIUS = 1
+local MAX_ORBIT_RADIUS = 100
+local ORBIT_SHAPE = "infinity" -- "infinity", "circle", "oval", "combo", or "sphere"
+local ORBIT_LEAD_TIME = 0.045 -- smooth velocity lead
+local SPIRAL_LOOP_KILL = true -- stays active on spiral until target leaves or orbit is stopped/reset
+local SPIRAL_STEP_DELAY = 0.02
+local MAX_SPIRAL_STEP_STUDS = 7.5
+local SPIRAL_RESET_INTERVAL = 8.0
+
+-- auto-reset & repeat spiral when LocalPlayer HP drops below 100
+local LOW_HP_THRESHOLD = 100
+local LOW_HP_RESET_COOLDOWN = 2.0
+local lastLowHpResetTime = 0
+
+-- auto-equip settings when spiral starts (prioritizes Short Sword)
+local AUTO_EQUIP_WEAPON = true
+local AUTO_EQUIP_WEAPONS = {
+	"Short Sword",
+	"Shortsword",
+	"Short_Sword",
+	"Short-Sword",
+	"Axe",
+	"Katana",
+	"Shovel",
+}
+
+-- predict void-evade & return settings
+local VOID_TELEPORT_CFRAME = CFrame.new(0, -450, 0)
+local SPIRAL_NEAR_STUDS = 20
+local VOID_SPAM_INTERVAL = 0.015
+local PREDICT_POLL_INTERVAL = 0.08
+local COOLDOWN_WAIT_TIMEOUT = 8
+
+-- tp to player offset (studs behind target)
+local TP_BEHIND_OFFSET = 3.5
+
+local orbitTasks = {}
+local orbitAngles = {}
+local orbitTargets = {}
+
+local allowedUsers = {}
+local allowedUserNames = {} -- lowercase username -> true for cross-server/chat give tracking
+local immuneUsers = {}
+
+local function isGrantedUser(plr)
+	if not plr then
+		return false
+	end
+	if allowedUsers[plr.UserId] == true then
+		return true
+	end
+	if allowedUserNames[tostring(plr.Name):lower()] == true then
+		return true
+	end
+	return false
+end
+
+local function canUseGodCommands(plr)
+	if not plr then
+		return false
+	end
+	return isOwnerAccount(plr) or isGrantedUser(plr)
+end
+
+local function grantGodAccess(target)
+	if not target then
+		return
+	end
+	allowedUsers[target.UserId] = true
+	allowedUserNames[tostring(target.Name):lower()] = true
+	pcall(function()
+		target:SetAttribute("HL_GodAccess", true)
+	end)
+end
+
+local function revokeGodAccess(target)
+	if not target or isAbsoluteOwner(target) then
+		return
+	end
+	allowedUsers[target.UserId] = nil
+	allowedUserNames[tostring(target.Name):lower()] = nil
+	pcall(function()
+		target:SetAttribute("HL_GodAccess", false)
+	end)
+end
+
+local noclipEnabled = false
+local noclipConnection = nil
+local savedPartCollisions = {}
+
+local passThroughEnabled = false
+local savedPassThroughSelfTouch = {}
+local savedPassThroughOtherTouch = {}
+
+local TRAINING_LIST = { "Burpee", "Think Hard", "Aura Farm", "Jumping Jack", "Situps" }
+
+local TRAINING_ACTIONS = {}
+for _, name in ipairs(TRAINING_LIST) do
+	TRAINING_ACTIONS[name] = true
+end
+
+local TOGGLES = {
+	combo = "God_Combo",
+	m1 = "God_M1",
+	m2 = "God_M2",
+	block = "God_Block",
+	grip = "God_Grip",
+	predict = "God_Predict",
+}
+
+local TOGGLE_ORDER = { "combo", "m1", "m2", "block", "grip", "predict" }
+
+local COMBO_SEQUENCE = { "M1", "M1", "M1", "M1", "M2", "M1" }
+local COMBO_STEP_DELAY = 0.08
+
+local panelRefreshers = {}
+local panelGui
+local notifHolder
+
+--==================================================
+-- BOTTOM-LEFT NOTIFICATION SYSTEM (BLOODY THEME)
+--==================================================
+
+local function ensureNotifHolder()
+	if notifHolder and notifHolder.Parent then
+		return notifHolder
+	end
+
+	local playerGui = LocalPlayer and (LocalPlayer:FindFirstChild("PlayerGui") or LocalPlayer:WaitForChild("PlayerGui", 5))
+	if not playerGui then
+		return nil
+	end
+
+	local notifGui = playerGui:FindFirstChild("HLGodsNotifs")
+	if not notifGui then
+		notifGui = Instance.new("ScreenGui")
+		notifGui.Name = "HLGodsNotifs"
+		notifGui.ResetOnSpawn = false
+		notifGui.IgnoreGuiInset = true
+		notifGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+		notifGui.DisplayOrder = 2147483640
+		notifGui.Parent = playerGui
+	else
+		notifGui.Enabled = true
+		notifGui.IgnoreGuiInset = true
+		notifGui.DisplayOrder = 2147483640
+	end
+
+	local holder = notifGui:FindFirstChild("BottomLeftStack")
+	if not holder then
+		holder = Instance.new("Frame")
+		holder.Name = "BottomLeftStack"
+		holder.AnchorPoint = Vector2.new(0, 1)
+		holder.Position = UDim2.new(0, 12, 1, -12)
+		holder.Size = UDim2.new(0, 280, 0, 250)
+		holder.BackgroundTransparency = 1
+		holder.Parent = notifGui
+
+		local listLayout = Instance.new("UIListLayout")
+		listLayout.FillDirection = Enum.FillDirection.Vertical
+		listLayout.VerticalAlignment = Enum.VerticalAlignment.Bottom
+		listLayout.HorizontalAlignment = Enum.HorizontalAlignment.Left
+		listLayout.SortOrder = Enum.SortOrder.LayoutOrder
+		listLayout.Padding = UDim.new(0, 6)
+		listLayout.Parent = holder
+	end
+
+	notifHolder = holder
+	return notifHolder
+end
+
+local notifCounter = 0
+
+local function showNotif(titleText, detailText, accentColor)
+	local holder = ensureNotifHolder()
+	if not holder then
+		return
+	end
+	holder.Visible = true
+
+	notifCounter += 1
+	local bloodAccent = accentColor or Color3.fromRGB(165, 10, 24)
+
+	local card = Instance.new("Frame")
+	card.Name = "NotifCard"
+	card.Visible = true
+	card.ZIndex = 20
+	card.Size = UDim2.new(1, 0, 0, 50)
+	card.BackgroundColor3 = Color3.fromRGB(12, 1, 3)
+	card.BackgroundTransparency = 0.05
+	card.BorderSizePixel = 0
+	card.LayoutOrder = notifCounter
+	card.Parent = holder
+	Instance.new("UICorner", card).CornerRadius = UDim.new(0, 5)
+
+	local stroke = Instance.new("UIStroke")
+	stroke.Color = bloodAccent
+	stroke.Thickness = 1.4
+	stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	stroke.Parent = card
+
+	local bar = Instance.new("Frame")
+	bar.Size = UDim2.new(0, 5, 1, 0)
+	bar.Position = UDim2.new(0, 0, 0, 0)
+	bar.BackgroundColor3 = Color3.fromRGB(210, 16, 32)
+	bar.BorderSizePixel = 0
+	bar.Parent = card
+	Instance.new("UICorner", bar).CornerRadius = UDim.new(0, 5)
+
+	local topLine = Instance.new("TextLabel")
+	topLine.Position = UDim2.new(0, 11, 0, 4)
+	topLine.Size = UDim2.new(1, -15, 0, 16)
+	topLine.BackgroundTransparency = 1
+	topLine.Text = tostring(titleText or "HL GODS"):upper()
+	topLine.TextColor3 = Color3.fromRGB(245, 75, 85)
+	topLine.TextXAlignment = Enum.TextXAlignment.Left
+	topLine.Font = Enum.Font.GothamBlack
+	topLine.TextSize = 11
+	topLine.TextTruncate = Enum.TextTruncate.AtEnd
+	topLine.Parent = card
+
+	local subLine = Instance.new("TextLabel")
+	subLine.Position = UDim2.new(0, 11, 0, 21)
+	subLine.Size = UDim2.new(1, -15, 0, 18)
+	subLine.BackgroundTransparency = 1
+	subLine.Text = tostring(detailText or "")
+	subLine.TextColor3 = Color3.fromRGB(245, 225, 228)
+	subLine.TextXAlignment = Enum.TextXAlignment.Left
+	subLine.Font = Enum.Font.GothamBold
+	subLine.TextSize = 11
+	subLine.TextTruncate = Enum.TextTruncate.AtEnd
+	subLine.Parent = card
+
+	task.delay(3.2, function()
+		if not card or not card.Parent then
+			return
+		end
+
+		local fadeFrame = TweenService:Create(card, TweenInfo.new(0.25), { BackgroundTransparency = 1 })
+		local fadeTop = TweenService:Create(topLine, TweenInfo.new(0.25), { TextTransparency = 1 })
+		local fadeSub = TweenService:Create(subLine, TweenInfo.new(0.25), { TextTransparency = 1 })
+		local fadeBar = TweenService:Create(bar, TweenInfo.new(0.25), { BackgroundTransparency = 1 })
+		local fadeStroke = TweenService:Create(stroke, TweenInfo.new(0.25), { Transparency = 1 })
+
+		fadeFrame:Play()
+		fadeTop:Play()
+		fadeSub:Play()
+		fadeBar:Play()
+		fadeStroke:Play()
+
+		fadeFrame.Completed:Once(function()
+			if card and card.Parent then
+				card:Destroy()
+			end
+		end)
+	end)
+end
+
+--==================================================
+-- CORE FUNCTIONS
+--==================================================
+
+local function findPlayer(searchName)
+	if not searchName or searchName == "" then
+		return nil
+	end
+
+	local query = searchName:lower()
+	local players = Players:GetPlayers()
+
+	for _, player in ipairs(players) do
+		if player.DisplayName:lower() == query then
+			return player
+		end
+	end
+
+	local displayMatches = {}
+	for _, player in ipairs(players) do
+		if player.DisplayName:lower():find(query, 1, true) then
+			table.insert(displayMatches, player)
+		end
+	end
+
+	if #displayMatches == 1 then
+		return displayMatches[1]
+	elseif #displayMatches > 1 then
+		warn("Multiple players match that display name. Be more specific.")
+		return nil
+	end
+
+	for _, player in ipairs(players) do
+		if player.Name:lower() == query then
+			return player
+		end
+	end
+
+	local nameMatches = {}
+	for _, player in ipairs(players) do
+		if player.Name:lower():find(query, 1, true) then
+			table.insert(nameMatches, player)
+		end
+	end
+
+	if #nameMatches == 1 then
+		return nameMatches[1]
+	elseif #nameMatches > 1 then
+		warn("Multiple players match that username. Be more specific.")
+		return nil
+	end
+
+	return nil
+end
+
+local function isPlayerImmune(player)
+	return player ~= nil and immuneUsers[player.UserId] == true
+end
+
+local IMMUNE_SAFE_DISTANCE = 25
+local EXTRA_COMBAT_REMOTES = { "AttackRemote", "SkillRemote", "Combat", "M1Remote", "HitRemote" }
+
+local function hasAnyImmunePlayers()
+	for _, isImm in pairs(immuneUsers) do
+		if isImm then
+			return true
+		end
+	end
+	return false
+end
+
+local function isAnyImmunePlayerNear(rangeStuds)
+	local char = LocalPlayer and LocalPlayer.Character
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	if not root then
+		return false
+	end
+
+	local threshold = rangeStuds or IMMUNE_SAFE_DISTANCE
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= LocalPlayer and isPlayerImmune(plr) then
+			local tChar = plr.Character
+			local tRoot = tChar and tChar:FindFirstChild("HumanoidRootPart")
+			if tRoot and (tRoot.Position - root.Position).Magnitude <= threshold then
+				return true
+			end
+		end
+	end
+
+	return false
+end
+
+local function isTargetOrArgImmune(arg)
+	if not arg then
+		return false
+	end
+
+	if typeof(arg) == "Instance" then
+		if arg:IsA("Player") then
+			return isPlayerImmune(arg)
+		end
+		if arg:IsA("Model") then
+			local plr = Players:GetPlayerFromCharacter(arg)
+			if plr and isPlayerImmune(plr) then
+				return true
+			end
+		elseif arg:IsA("BasePart") then
+			local model = arg:FindFirstAncestorOfClass("Model")
+			if model then
+				local plr = Players:GetPlayerFromCharacter(model)
+				if plr and isPlayerImmune(plr) then
+					return true
+				end
+			end
+		end
+	elseif type(arg) == "table" then
+		for k, v in pairs(arg) do
+			if isTargetOrArgImmune(k) or isTargetOrArgImmune(v) then
+				return true
+			end
+		end
+	end
+
+	return false
+end
+
+local function shouldBlockAttackForImmune(arg)
+	if passThroughEnabled then
+		return true
+	end
+
+	if isTargetOrArgImmune(arg) then
+		return true
+	end
+
+	if not hasAnyImmunePlayers() then
+		return false
+	end
+
+	local activeTarget = orbitTargets[LocalPlayer]
+	if activeTarget and isPlayerImmune(activeTarget) then
+		return true
+	end
+
+	return isAnyImmunePlayerNear(IMMUNE_SAFE_DISTANCE)
+end
+
+local function canPerformAttack()
+	return not shouldBlockAttackForImmune()
+end
+
+local function setImmuneSafeDistance(dist)
+	if dist and dist >= 1 and dist <= 200 then
+		IMMUNE_SAFE_DISTANCE = math.floor(dist * 100) / 100
+		print("Immune safe distance:", IMMUNE_SAFE_DISTANCE)
+		return true
+	end
+
+	warn("Use an immune safe distance between 1 and 200.")
+	return false
+end
+
+local setToggle
+local stopToggleLoop
+local removeVisualHitbox
+local stopOrbit
+local teleportCharacterTo
+local applyImmuneHitShield
+local restoreImmuneHitShield
+local restoreSingleHrpProps
+local resetAll
+local startOrbit
+local stepHrpHitboxes
+local sendChatMessage
+
+local savedImmunePartTouch = {}
+
+restoreImmuneHitShield = function(targetPlayer)
+	if not targetPlayer then
+		return
+	end
+
+	local userMap = savedImmunePartTouch[targetPlayer.UserId]
+	if userMap then
+		for part, wasTouchable in pairs(userMap) do
+			if part and part.Parent and part:IsA("BasePart") then
+				pcall(function()
+					part.CanTouch = wasTouchable
+				end)
+			end
+			userMap[part] = nil
+		end
+		savedImmunePartTouch[targetPlayer.UserId] = nil
+	end
+end
+
+applyImmuneHitShield = function(targetPlayer)
+	if not targetPlayer or targetPlayer == LocalPlayer or not isPlayerImmune(targetPlayer) then
+		return
+	end
+
+	local character = targetPlayer.Character
+	if not character then
+		return
+	end
+
+	local userMap = savedImmunePartTouch[targetPlayer.UserId]
+	if not userMap then
+		userMap = {}
+		savedImmunePartTouch[targetPlayer.UserId] = userMap
+	end
+
+	for _, desc in ipairs(character:GetDescendants()) do
+		if desc:IsA("BasePart") then
+			if userMap[desc] == nil then
+				userMap[desc] = desc.CanTouch
+			end
+			pcall(function()
+				desc.CanTouch = false
+				desc.CanQuery = false
+			end)
+		end
+	end
+end
+
+local function enforcePlayerHitboxState(targetPlayer)
+	if not targetPlayer or targetPlayer == LocalPlayer then
+		return
+	end
+
+	if isPlayerImmune(targetPlayer) then
+		removeVisualHitbox(targetPlayer)
+		applyImmuneHitShield(targetPlayer)
+		return
+	end
+
+	restoreImmuneHitShield(targetPlayer)
+	if hrpHitboxEnabled then
+		stepHrpHitboxes()
+	end
+end
+
+local function setPlayerImmune(player, state)
+	if not player then
+		return false
+	end
+
+	if state then
+		immuneUsers[player.UserId] = true
+		if orbitTargets[LocalPlayer] == player then
+			stopOrbit(LocalPlayer)
+		end
+		stopOrbit(player)
+		if restoreSingleHrpProps then
+			restoreSingleHrpProps(player)
+		end
+		removeVisualHitbox(player)
+		applyImmuneHitShield(player)
+	else
+		immuneUsers[player.UserId] = nil
+		restoreImmuneHitShield(player)
+		enforcePlayerHitboxState(player)
+	end
+
+	return true
+end
+
+local function teleportToPlayer(target)
+	if not target or target == LocalPlayer then
+		warn("Invalid TP target.")
+		return false
+	end
+
+	if isPlayerImmune(target) then
+		warn("Target is marked immune.")
+		return false
+	end
+
+	local targetChar = target.Character
+	local targetRoot = targetChar and targetChar:FindFirstChild("HumanoidRootPart")
+	if not targetRoot then
+		warn("Target has no HumanoidRootPart.")
+		return false
+	end
+
+	local goalCFrame = CFrame.lookAt(
+		targetRoot.Position - (targetRoot.CFrame.LookVector * TP_BEHIND_OFFSET) + Vector3.new(0, 1, 0),
+		targetRoot.Position
+	)
+
+	return teleportCharacterTo(goalCFrame)
+end
+
+local function refreshPanel()
+	for _, fn in ipairs(panelRefreshers) do
+		fn()
+	end
+end
+
+--==================================================
+-- NOCLIP (LOCAL CHARACTER; MANUAL OFF ONLY)
+--==================================================
+
+local function restorePassThroughTouch()
+	for part, wasTouchable in pairs(savedPassThroughSelfTouch) do
+		if part and part.Parent and part:IsA("BasePart") then
+			pcall(function()
+				part.CanTouch = wasTouchable
+			end)
+		end
+		savedPassThroughSelfTouch[part] = nil
+	end
+
+	for part, wasTouchable in pairs(savedPassThroughOtherTouch) do
+		if part and part.Parent and part:IsA("BasePart") then
+			pcall(function()
+				part.CanTouch = wasTouchable
+			end)
+		end
+		savedPassThroughOtherTouch[part] = nil
+	end
+end
+
+local function applyPassThroughTouch()
+	local character = LocalPlayer and LocalPlayer.Character
+	if character then
+		for _, part in ipairs(character:GetDescendants()) do
+			if part:IsA("BasePart") then
+				if savedPassThroughSelfTouch[part] == nil then
+					savedPassThroughSelfTouch[part] = part.CanTouch
+				end
+				if part.CanTouch then
+					pcall(function()
+						part.CanTouch = false
+					end)
+				end
+			end
+		end
+	end
+
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= LocalPlayer and plr.Character then
+			for _, desc in ipairs(plr.Character:GetDescendants()) do
+				if desc:IsA("BasePart") then
+					if savedPassThroughOtherTouch[desc] == nil then
+						savedPassThroughOtherTouch[desc] = desc.CanTouch
+					end
+					if desc.CanTouch then
+						pcall(function()
+							desc.CanTouch = false
+						end)
+					end
+				end
+			end
+		end
+	end
+end
+
+local function restoreNoclipCollisions()
+	for part, wasCollidable in pairs(savedPartCollisions) do
+		if part and part.Parent then
+			pcall(function()
+				part.CanCollide = wasCollidable
+			end)
+		end
+		savedPartCollisions[part] = nil
+	end
+end
+
+local function applyNoclipStep()
+	local character = LocalPlayer and LocalPlayer.Character
+	if not character then
+		return
+	end
+
+	for _, part in ipairs(character:GetDescendants()) do
+		if part:IsA("BasePart") then
+			if savedPartCollisions[part] == nil then
+				savedPartCollisions[part] = part.CanCollide
+			end
+			if part.CanCollide then
+				pcall(function()
+					part.CanCollide = false
+				end)
+			end
+		end
+	end
+
+	if passThroughEnabled then
+		applyPassThroughTouch()
+	end
+end
+
+local function setNoclip(state)
+	noclipEnabled = state == true
+
+	if noclipConnection then
+		noclipConnection:Disconnect()
+		noclipConnection = nil
+	end
+
+	if noclipEnabled or passThroughEnabled then
+		applyNoclipStep()
+		noclipConnection = RunService.Stepped:Connect(applyNoclipStep)
+	else
+		restoreNoclipCollisions()
+		restorePassThroughTouch()
+	end
+
+	refreshPanel()
+end
+
+local function setPassThrough(state)
+	passThroughEnabled = state == true
+
+	if passThroughEnabled then
+		if not noclipEnabled then
+			noclipEnabled = true
+		end
+		applyNoclipStep()
+		if not noclipConnection then
+			noclipConnection = RunService.Stepped:Connect(applyNoclipStep)
+		end
+	else
+		restorePassThroughTouch()
+		if not noclipEnabled and noclipConnection then
+			noclipConnection:Disconnect()
+			noclipConnection = nil
+			restoreNoclipCollisions()
+		end
+	end
+
+	refreshPanel()
+end
+
+local lastEquippedWeaponName = nil
+
+local function normalizeWeaponMatchName(str)
+	return tostring(str or ""):lower():gsub("[%s_%-]", "")
+end
+
+local function isMatchingWeaponName(toolName, weaponName)
+	local lowerName = tostring(toolName or ""):lower()
+	local targetLower = tostring(weaponName or ""):lower()
+	if targetLower == "" then
+		return false
+	end
+	if lowerName == targetLower or lowerName:find(targetLower, 1, true) ~= nil then
+		return true
+	end
+	local normTool = normalizeWeaponMatchName(toolName)
+	local normTarget = normalizeWeaponMatchName(weaponName)
+	return normTarget ~= "" and (normTool == normTarget or normTool:find(normTarget, 1, true) ~= nil)
+end
+
+local function isShortSwordTool(tool)
+	if not tool or not tool:IsA("Tool") then
+		return false
+	end
+	local n = tostring(tool.Name or ""):lower()
+	local norm = normalizeWeaponMatchName(tool.Name)
+	return n:find("short sword", 1, true) ~= nil
+		or n:find("shortsword", 1, true) ~= nil
+		or norm:find("shortsword", 1, true) ~= nil
+		or (n:find("short", 1, true) ~= nil and n:find("sword", 1, true) ~= nil)
+end
+
+local function searchBackpackAndContainersForWeapon(player)
+	local character = player and player.Character
+	local backpack = player and player:FindFirstChild("Backpack")
+	local containers = {
+		backpack,
+		character,
+		player and player:FindFirstChild("StarterGear"),
+		player and player:FindFirstChild("PlayerGui"),
+		player,
+	}
+
+	for _, container in ipairs(containers) do
+		if container then
+			for _, item in ipairs(container:GetDescendants()) do
+				if item:IsA("Tool") and isShortSwordTool(item) then
+					return item
+				end
+			end
+		end
+	end
+
+	for _, weaponName in ipairs(AUTO_EQUIP_WEAPONS) do
+		for _, container in ipairs(containers) do
+			if container then
+				local exact = container:FindFirstChild(weaponName)
+				if exact and exact:IsA("Tool") then
+					return exact
+				end
+
+				for _, item in ipairs(container:GetDescendants()) do
+					if item:IsA("Tool") and isMatchingWeaponName(item.Name, weaponName) then
+						return item
+					end
+				end
+			end
+		end
+	end
+
+	if backpack then
+		for _, item in ipairs(backpack:GetChildren()) do
+			if item:IsA("Tool") then
+				return item
+			end
+		end
+	end
+	if character then
+		for _, item in ipairs(character:GetChildren()) do
+			if item:IsA("Tool") then
+				return item
+			end
+		end
+	end
+
+	return nil
+end
+
+local function equipPreferredWeapon(player)
+	if not AUTO_EQUIP_WEAPON or player ~= LocalPlayer then
+		return
+	end
+
+	local character = player.Character
+	if not character then
+		return
+	end
+
+	local humanoid = character:FindFirstChildOfClass("Humanoid")
+	if not humanoid or humanoid.Health <= 0 then
+		return
+	end
+
+	local backpack = player:FindFirstChild("Backpack")
+	local preferred = searchBackpackAndContainersForWeapon(player)
+	if not preferred or not preferred:IsA("Tool") then
+		return
+	end
+
+	if preferred.Parent == character then
+		if lastEquippedWeaponName ~= preferred.Name then
+			lastEquippedWeaponName = preferred.Name
+			showNotif("EQUIPPED", preferred.Name)
+		end
+		return
+	end
+
+	for _, child in ipairs(character:GetChildren()) do
+		if child:IsA("Tool") and child ~= preferred then
+			pcall(function()
+				humanoid:UnequipTools()
+			end)
+			break
+		end
+	end
+
+	local function tryEquipOnce()
+		if not preferred or not preferred.Parent or not character or not character.Parent then
+			return false
+		end
+		if preferred.Parent == character then
+			return true
+		end
+
+		pcall(function()
+			if backpack and preferred.Parent ~= backpack and preferred.Parent ~= character then
+				preferred.Parent = backpack
+			end
+			if humanoid and humanoid.Health > 0 then
+				humanoid:EquipTool(preferred)
+			end
+			if preferred.Parent ~= character and character.Parent then
+				preferred.Parent = character
+			end
+		end)
+
+		return preferred.Parent == character
+	end
+
+	local equippedNow = tryEquipOnce()
+
+	task.spawn(function()
+		for _ = 1, 8 do
+			if not preferred or not preferred.Parent or not character or not character.Parent then
+				break
+			end
+			if preferred.Parent == character then
+				break
+			end
+			tryEquipOnce()
+			RunService.Heartbeat:Wait()
+		end
+	end)
+
+	if (equippedNow or preferred.Parent == character) and lastEquippedWeaponName ~= preferred.Name then
+		lastEquippedWeaponName = preferred.Name
+		showNotif("EQUIPPED", preferred.Name)
+	end
+end
+
+sendChatMessage = function(msg)
+	pcall(function()
+		if TextChatService.ChatVersion == Enum.ChatVersion.TextChatService then
+			local general = TextChatService:FindFirstChild("TextChannels")
+				and TextChatService.TextChannels:FindFirstChild("RBXGeneral")
+			if general and general:IsA("TextChannel") then
+				general:SendAsync(msg)
+			end
+		end
+	end)
+	pcall(function()
+		local sayMsg = ReplicatedStorage:FindFirstChild("DefaultChatSystemChatEvents")
+			and ReplicatedStorage.DefaultChatSystemChatEvents:FindFirstChild("SayMessageRequest")
+		if sayMsg and sayMsg:IsA("RemoteEvent") then
+			sayMsg:FireServer(msg, "All")
+		end
+	end)
+end
+
+stopOrbit = function(player, manualStop)
+	local currentTarget = orbitTargets[player]
+	local targetName = currentTarget and currentTarget.Name or nil
+	local targetLeft = currentTarget ~= nil and Players:FindFirstChild(currentTarget.Name) == nil
+	orbitTasks[player] = nil
+	orbitAngles[player] = nil
+	orbitTargets[player] = nil
+	if (manualStop or targetLeft) and player == LocalPlayer then
+		if setToggle then
+			pcall(function()
+				setToggle(player, "m1", false)
+				setToggle(player, "m2", false)
+				setToggle(player, "block", false)
+			end)
+		end
+		if targetName and sendChatMessage then
+			pcall(function()
+				sendChatMessage("HEAVENLY HAVE MERCY ON YOU (" .. targetName .. " )")
+			end)
+		end
+	end
+end
+
+local function ensureCombatHitboxTouch(character, targetCharacter, targetPlayer)
+	if passThroughEnabled or isPlayerImmune(targetPlayer) or isAnyImmunePlayerNear(math.max(HITBOX_REACH_STUDS, IMMUNE_SAFE_DISTANCE)) then
+		for _, plr in ipairs(Players:GetPlayers()) do
+			if plr ~= LocalPlayer and isPlayerImmune(plr) then
+				applyImmuneHitShield(plr)
+			end
+		end
+		return
+	end
+	if character then
+		for _, desc in ipairs(character:GetDescendants()) do
+			if desc:IsA("BasePart") then
+				pcall(function()
+					if not desc.CanTouch then
+						desc.CanTouch = true
+					end
+					if not desc.CanQuery then
+						desc.CanQuery = true
+					end
+				end)
+			end
+		end
+	end
+	if targetCharacter and not isPlayerImmune(targetPlayer) then
+		for _, desc in ipairs(targetCharacter:GetDescendants()) do
+			if desc:IsA("BasePart") then
+				pcall(function()
+					if not desc.CanTouch then
+						desc.CanTouch = true
+					end
+					if not desc.CanQuery then
+						desc.CanQuery = true
+					end
+				end)
+			end
+		end
+	end
+end
+
+local function clearStuckSpiralAnim(character, humanoid, forceCleanAll)
+	if not character then
+		return
+	end
+	local hum = humanoid or character:FindFirstChildOfClass("Humanoid")
+	if hum then
+		pcall(function()
+			hum.PlatformStand = false
+			hum.Sit = false
+			local st = hum:GetState()
+			if st == Enum.HumanoidStateType.Seated
+				or st == Enum.HumanoidStateType.PlatformStanding
+				or st == Enum.HumanoidStateType.FallingDown
+				or st == Enum.HumanoidStateType.Physics
+				or st == Enum.HumanoidStateType.Ragdoll
+			then
+				hum:ChangeState(Enum.HumanoidStateType.Running)
+			end
+		end)
+		local animator = hum:FindFirstChildOfClass("Animator")
+		if animator then
+			for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
+				local animName = tostring(track.Name or ""):lower()
+				local isCombatOrLocomotion = animName:find("walk") or animName:find("run") or animName:find("idle")
+					or animName:find("jump") or animName:find("fall") or animName:find("m1") or animName:find("m2")
+					or animName:find("swing") or animName:find("slash") or animName:find("attack") or animName:find("block")
+				if forceCleanAll or not isCombatOrLocomotion or animName:find("spiral") or animName:find("orbit") or animName:find("spin") or animName:find("freeze") or animName:find("stuck") or animName:find("tp") or animName:find("dash") then
+					pcall(function()
+						track:Stop(0)
+					end)
+				end
+			end
+		end
+	end
+end
+
+local function getCharacterRootPart(char)
+	if not char then
+		return nil
+	end
+	return char:FindFirstChild("HumanoidRootPart")
+		or char:FindFirstChild("UpperTorso")
+		or char:FindFirstChild("Torso")
+		or char:FindFirstChildWhichIsA("BasePart")
+end
+
+local function forceCharacterCFrame(character, root, cf, vel)
+	if not character or typeof(cf) ~= "CFrame" then
+		return
+	end
+	local safeVel = (typeof(vel) == "Vector3") and vel or Vector3.zero
+	pcall(function()
+		character:PivotTo(cf)
+	end)
+	if root and root:IsA("BasePart") then
+		pcall(function()
+			if root.Anchored then
+				root.Anchored = false
+			end
+			root.CFrame = cf
+			root.AssemblyLinearVelocity = safeVel
+			root.AssemblyAngularVelocity = Vector3.zero
+		end)
+	end
+end
+
+local function computeTwoDiagonalPetalsOffset(angle, radius, verticalCoil)
+	local safeAngle = tonumber(angle) or 0
+	local safeCoil = tonumber(verticalCoil) or 0
+	local activeRadius = math.clamp(tonumber(radius) or ORBIT_RADIUS, 1, MAX_ORBIT_RADIUS)
+	local lobe = math.sin(safeAngle)
+	local reach = activeRadius * (0.65 + 0.95 * math.abs(lobe))
+
+	local diagX = math.cos(safeAngle) * (1 / math.sqrt(2))
+	local diagZ = math.cos(safeAngle) * (1 / math.sqrt(2))
+	local horizX = math.cos(safeAngle)
+	local horizZ = 0
+
+	local diagWeight = 0.5 + 0.5 * math.cos(safeAngle)
+	local horizWeight = 1 - diagWeight
+	local dx = (diagX * diagWeight + horizX * horizWeight) * math.sqrt(2)
+	local dz = (diagZ * diagWeight + horizZ * horizWeight) * math.sqrt(2)
+
+	local px = dx * reach
+	local pz = dz * reach
+	local py = math.sin(safeAngle * 2) * (activeRadius * 0.22) + (safeCoil * 0.25)
+	return Vector3.new(px, py, pz)
+end
+
+local function computeSpiralOffset(shape, angle, radius, spiralScale, verticalCoil, now, cycleProgress)
+	local safeAngle = tonumber(angle) or 0
+	local safeScale = tonumber(spiralScale) or 1
+	local safeCoil = tonumber(verticalCoil) or 0
+	local safeNow = tonumber(now) or os.clock()
+	local activeRadius = math.clamp(tonumber(radius) or ORBIT_RADIUS, 1, MAX_ORBIT_RADIUS)
+
+	if shape == "infinity" then
+		return computeTwoDiagonalPetalsOffset(safeAngle, activeRadius, safeCoil)
+	elseif shape == "sphere" then
+		local pitch = math.sin(safeAngle * 0.45) * (math.pi * 0.45)
+		local r = activeRadius * safeScale
+		local horizRadius = math.cos(pitch) * r
+		return Vector3.new(
+			math.cos(safeAngle) * horizRadius,
+			math.sin(pitch) * r,
+			math.sin(safeAngle) * horizRadius
+		)
+	elseif shape == "oval" then
+		local rx = activeRadius * 1.65 * safeScale
+		local rz = activeRadius * 0.95 * safeScale
+		return Vector3.new(math.cos(safeAngle) * rx, safeCoil * 0.45, math.sin(safeAngle) * rz)
+	elseif shape == "combo" then
+		local pulse = 0.78 + 0.35 * math.sin(safeNow * 2.4)
+		local r = activeRadius * safeScale * pulse
+		local tilt = safeAngle * 0.5
+		local ox = math.cos(safeAngle) * r
+		local oz = math.sin(safeAngle) * r
+		return Vector3.new(
+			ox * math.cos(tilt) - oz * math.sin(tilt),
+			safeCoil * 0.5,
+			ox * math.sin(tilt) + oz * math.cos(tilt)
+		)
+	else
+		local r = activeRadius * safeScale
+		return Vector3.new(math.cos(safeAngle) * r, safeCoil * 0.45, math.sin(safeAngle) * r)
+	end
+end
+
+local function triggerLowHpResetAndRepeat(player, target)
+	if player ~= LocalPlayer then
+		return
+	end
+	local now = os.clock()
+	if (now - lastLowHpResetTime) < LOW_HP_RESET_COOLDOWN then
+		return
+	end
+	lastLowHpResetTime = now
+
+	local repeatTarget = target or orbitTargets[player]
+	local savedShape = ORBIT_SHAPE
+	local savedSpeed = ORBIT_SPEED
+	local savedRadius = ORBIT_RADIUS
+
+	showNotif("LOW HP RESET", "HP < 100 -> Reset & Repeating Spiral")
+	resetAll(player)
+
+	ORBIT_SHAPE = savedShape
+	ORBIT_SPEED = savedSpeed
+	ORBIT_RADIUS = savedRadius
+
+	if repeatTarget and Players:FindFirstChild(repeatTarget.Name) then
+		task.defer(function()
+			local char = player.Character
+			local hum = char and char:FindFirstChildOfClass("Humanoid")
+			if hum and hum.Health > 0 and Players:FindFirstChild(repeatTarget.Name) then
+				SPIRAL_LOOP_KILL = true
+				startOrbit(player, repeatTarget)
+			end
+		end)
+	end
+end
+
+startOrbit = function(player, target)
+	if player == target or not target then
+		return
+	end
+
+	local targetIsImmune = isPlayerImmune(target)
+
+	if not targetIsImmune then
+		equipPreferredWeapon(player)
+		if player == LocalPlayer and setToggle then
+			pcall(function()
+				setToggle(player, "m1", true)
+				setToggle(player, "m2", true)
+				setToggle(player, "block", true)
+			end)
+		end
+	end
+	stopOrbit(player)
+
+	local token = {}
+	orbitTasks[player] = token
+	orbitAngles[player] = 0
+	orbitTargets[player] = target
+
+	local startTime = os.clock()
+	local last = startTime
+	local lastEquipCheck = 0
+	local lastSwingTime = 0
+	local lastVoidArrivalTime = 0
+	local voidApproachInProgress = false
+	local missingTargetSince = nil
+	local prevTargetPos = nil
+	local smoothedTargetVel = Vector3.zero
+	local smoothedOffset = nil
+	local stepConn
+
+	local function stepSpiral()
+		if orbitTasks[player] ~= token then
+			if stepConn then
+				stepConn:Disconnect()
+				stepConn = nil
+			end
+			return
+		end
+
+		if not Players:FindFirstChild(target.Name) then
+			stopOrbit(player)
+			if stepConn then
+				stepConn:Disconnect()
+				stepConn = nil
+			end
+			return
+		end
+
+		local now = os.clock()
+		local rawDt = now - last
+		last = now
+		local dt = math.clamp(rawDt, 0.004, 0.05)
+
+		local character = player.Character
+		local targetCharacter = target.Character
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		local root = getCharacterRootPart(character)
+		local targetRoot = getCharacterRootPart(targetCharacter)
+
+		if not character or not root or not targetRoot then
+			if not missingTargetSince then
+				missingTargetSince = now
+			elseif (now - missingTargetSince) > 5 then
+				stopOrbit(player)
+				if stepConn then
+					stepConn:Disconnect()
+					stepConn = nil
+				end
+			end
+			return
+		end
+
+		missingTargetSince = nil
+
+		if player == LocalPlayer and humanoid and humanoid.Health > 0 and humanoid.Health < LOW_HP_THRESHOLD then
+			if stepConn then
+				stepConn:Disconnect()
+				stepConn = nil
+			end
+			triggerLowHpResetAndRepeat(player, target)
+			return
+		end
+
+		if humanoid then
+			clearStuckSpiralAnim(character, humanoid)
+		end
+
+		if not isPlayerImmune(target) and (now - lastEquipCheck) >= 0.35 then
+			lastEquipCheck = now
+			equipPreferredWeapon(player)
+			if player == LocalPlayer and setToggle then
+				pcall(function()
+					if player:GetAttribute(TOGGLES.m1) ~= true then
+						setToggle(player, "m1", true)
+					end
+					if player:GetAttribute(TOGGLES.m2) ~= true then
+						setToggle(player, "m2", true)
+					end
+					if player:GetAttribute(TOGGLES.block) ~= true then
+						setToggle(player, "block", true)
+					end
+				end)
+			end
+		end
+		ensureCombatHitboxTouch(character, targetCharacter, target)
+
+		local degPerSec = math.clamp(tonumber(ORBIT_SPEED) or 100, 1, 3000)
+		local fullPathSpan = (math.pi * 2) + (math.pi * 1.15)
+		orbitAngles[player] = (tonumber(orbitAngles[player]) or 0) + (math.rad(degPerSec) * dt)
+
+		local angle = orbitAngles[player]
+		local baseRadius = math.clamp(tonumber(ORBIT_RADIUS) or 24, MIN_ORBIT_RADIUS, MAX_ORBIT_RADIUS)
+		local radius = math.max(baseRadius * 1.65, baseRadius + 12)
+		local cycleProgress = math.clamp((angle % fullPathSpan) / fullPathSpan, 0, 1)
+		local spiralScale = 0.92 + (0.28 * math.abs(math.sin(angle)))
+		local verticalCoil = math.sin(angle * 2) * (radius * 0.18 * spiralScale)
+
+		local rawOffset = computeSpiralOffset(ORBIT_SHAPE, angle, radius, spiralScale, verticalCoil, now, cycleProgress)
+		if ORBIT_SHAPE == "infinity" then
+			rawOffset = computeTwoDiagonalPetalsOffset(angle, radius, verticalCoil)
+		end
+
+		if typeof(rawOffset) ~= "Vector3" then
+			rawOffset = Vector3.new(0, 0, math.min(radius, SPIRAL_NEAR_STUDS))
+		end
+
+		if typeof(smoothedOffset) ~= "Vector3" then
+			smoothedOffset = rawOffset
+		else
+			smoothedOffset = smoothedOffset:Lerp(rawOffset, math.clamp(dt * 24, 0.2, 0.92))
+		end
+
+		local curTargetPos = targetRoot.Position
+		local rawVel = targetRoot.AssemblyLinearVelocity
+		if typeof(rawVel) ~= "Vector3" then
+			rawVel = Vector3.zero
+		end
+		if typeof(prevTargetPos) == "Vector3" and rawDt > 1e-4 then
+			local posVel = (curTargetPos - prevTargetPos) / math.clamp(rawDt, 0.004, 0.1)
+			if posVel.Magnitude < 250 then
+				rawVel = rawVel:Lerp(posVel, 0.65)
+			end
+		end
+		prevTargetPos = curTargetPos
+		smoothedTargetVel = smoothedTargetVel:Lerp(rawVel, math.clamp(dt * 16, 0.15, 0.8))
+
+		local activeCenter = curTargetPos + (smoothedTargetVel * (ORBIT_LEAD_TIME * 1.15))
+		local goalPos = activeCenter + smoothedOffset
+		local lookTarget = activeCenter + (smoothedTargetVel * 0.03)
+
+		local currentPos = root.Position
+		local rawDistToTarget = (curTargetPos - currentPos).Magnitude
+		local effectiveOrbitZone = math.max(SPIRAL_NEAR_STUDS, radius * 1.65 + 10)
+		local isFarFromTarget = rawDistToTarget > effectiveOrbitZone
+
+		local function expSmoothAlpha(rate, delta)
+			return 1 - math.exp(-rate * delta)
+		end
+
+		if isFarFromTarget and not voidApproachInProgress and (now - lastVoidArrivalTime) >= 0.25 then
+			voidApproachInProgress = true
+			if not noclipEnabled then
+				setNoclip(true)
+			end
+			clearStuckSpiralAnim(character, humanoid, true)
+
+			task.spawn(function()
+				local spamDuration = 0.12
+				local spamStart = os.clock()
+
+				while orbitTasks[player] == token and (os.clock() - spamStart) < spamDuration do
+					local curChar = player.Character
+					local curHum = curChar and curChar:FindFirstChildOfClass("Humanoid")
+					local curRoot = getCharacterRootPart(curChar)
+					if not curChar or not curRoot or (curHum and curHum.Health <= 0) then
+						break
+					end
+
+					clearStuckSpiralAnim(curChar, curHum, true)
+					forceCharacterCFrame(curChar, curRoot, VOID_TELEPORT_CFRAME, Vector3.zero)
+					task.wait(VOID_SPAM_INTERVAL)
+				end
+
+				if orbitTasks[player] == token then
+					local curChar = player.Character
+					local curHum = curChar and curChar:FindFirstChildOfClass("Humanoid")
+					local curRoot = getCharacterRootPart(curChar)
+					local curTRoot = getCharacterRootPart(target.Character)
+
+					if curChar and curRoot and curTRoot and (not curHum or curHum.Health > 0) then
+						clearStuckSpiralAnim(curChar, curHum, true)
+						local tPos = curTRoot.Position
+						local fallbackDir = -curTRoot.CFrame.LookVector
+						local entryOffset = smoothedOffset
+						if typeof(entryOffset) ~= "Vector3" or entryOffset.Magnitude < 0.01 then
+							entryOffset = fallbackDir * math.max(4, math.min(SPIRAL_NEAR_STUDS - 2, 8))
+						elseif entryOffset.Magnitude > SPIRAL_NEAR_STUDS then
+							entryOffset = entryOffset.Unit * math.max(4, SPIRAL_NEAR_STUDS - 2)
+						end
+						local arrivalCf = CFrame.lookAt(tPos + entryOffset, tPos)
+						forceCharacterCFrame(curChar, curRoot, arrivalCf, Vector3.zero)
+						RunService.Heartbeat:Wait()
+						forceCharacterCFrame(curChar, curRoot, arrivalCf, Vector3.zero)
+					end
+				end
+
+				lastVoidArrivalTime = os.clock()
+				voidApproachInProgress = false
+			end)
+		elseif not voidApproachInProgress then
+			local alpha = expSmoothAlpha(28, dt)
+			local nextPos = currentPos:Lerp(goalPos, alpha)
+			local desiredCf = CFrame.lookAt(nextPos, lookTarget)
+			local blendedCf = root.CFrame:Lerp(desiredCf, alpha)
+			local tangentDir = (nextPos - currentPos)
+			local tangentVel = tangentDir.Magnitude > 1e-3 and (tangentDir.Unit * math.min(tangentDir.Magnitude / math.max(dt, 0.004), 110)) or Vector3.zero
+			local blendedVel = smoothedTargetVel + (tangentVel * 0.2)
+			forceCharacterCFrame(character, root, blendedCf, blendedVel)
+		end
+
+		if not isPlayerImmune(target) and not passThroughEnabled and not shouldBlockAttackForImmune(targetCharacter) then
+			local distToTarget = (root.Position - curTargetPos).Magnitude
+			if distToTarget <= math.max(16, HITBOX_REACH_STUDS + 4) and (now - lastSwingTime) >= 0.12 then
+				lastSwingTime = now
+				pcall(function()
+					local tool = character and character:FindFirstChildOfClass("Tool")
+					if tool and tool.Activate then
+						tool:Activate()
+					end
+				end)
+				fireCombatRemoteAction("M1", targetCharacter, targetRoot)
+				tapButton("M1")
+			end
+		end
+
+		if character then
+			for _, part in ipairs(character:GetChildren()) do
+				if part:IsA("BasePart") and part.Anchored then
+					pcall(function()
+						part.Anchored = false
+					end)
+				end
+			end
+		end
+	end
+
+	local okConn, conn = pcall(function()
+		return RunService.RenderStepped:Connect(stepSpiral)
+	end)
+	if okConn and conn then
+		stepConn = conn
+	else
+		stepConn = RunService.Heartbeat:Connect(stepSpiral)
+	end
+end
+
+--==================================================
+-- PRESS THE GAME'S OWN BUTTONS (M1 / M2 / Block / Grip)
+--==================================================
+
+local TOGGLE_LOOPS = {
+	m1 = { button = "M1", delay = 0.08 },
+	m2 = { button = "M2", delay = 0.08 },
+	grip = { button = "Grip", delay = 0.5 },
+}
+
+local cachedCombatRemote = nil
+
+local function fireCombatRemoteAction(actionName, ...)
+	local upperAction = tostring(actionName or ""):upper()
+	local varargs = { ... }
+	if (upperAction == "M1" or upperAction == "M2" or upperAction == "GRIP" or upperAction == "HIT" or upperAction == "ATTACK")
+		and shouldBlockAttackForImmune(varargs)
+	then
+		return
+	end
+
+	if not cachedCombatRemote or not cachedCombatRemote.Parent then
+		local ok, remote = pcall(function()
+			local repStorage = ReplicatedStorage
+			local direct = repStorage:FindFirstChild("CombatRemote", true)
+			if direct and direct:IsA("RemoteEvent") then
+				return direct
+			end
+			for _, rName in ipairs(EXTRA_COMBAT_REMOTES) do
+				local found = repStorage:FindFirstChild(rName, true)
+				if found and found:IsA("RemoteEvent") then
+					return found
+				end
+			end
+			for _, desc in ipairs(repStorage:GetDescendants()) do
+				if desc:IsA("RemoteEvent") then
+					local ln = desc.Name:lower()
+					if ln:find("combat") or ln:find("attack") or ln:find("m1") or ln:find("hit") or ln:find("swing") then
+						return desc
+					end
+				end
+			end
+			return nil
+		end)
+		if ok and remote and remote:IsA("RemoteEvent") then
+			cachedCombatRemote = remote
+		else
+			return
+		end
+	end
+
+	pcall(function()
+		if #varargs > 0 then
+			cachedCombatRemote:FireServer(actionName, table.unpack(varargs))
+		else
+			cachedCombatRemote:FireServer(actionName)
+		end
+	end)
+end
+
+local function fireCombatRemoteM1()
+	if not canPerformAttack() then
+		return
+	end
+
+	fireCombatRemoteAction("M1")
+end
+
+local toggleTokens = {}
+local blockHeld = false
+local predictEvadeActive = false
+
+local function getGameButton(name)
+	local pg = LocalPlayer:FindFirstChild("PlayerGui")
+	local mb = pg and pg:FindFirstChild("MobileButtons")
+	local frame = mb and mb:FindFirstChild("MobileButtonsFrame")
+	return frame and frame:FindFirstChild(name)
+end
+
+local function fireButtonSignal(btn, signalName)
+	local ok = false
+
+	if firesignal then
+		ok = pcall(function()
+			firesignal(btn[signalName])
+		end)
+	end
+
+	if not ok and getconnections then
+		pcall(function()
+			for _, c in ipairs(getconnections(btn[signalName])) do
+				c:Fire()
+			end
+		end)
+	end
+end
+
+local function tapButton(name)
+	local upperName = tostring(name or ""):upper()
+	if (upperName == "M1" or upperName == "M2" or upperName == "GRIP") and shouldBlockAttackForImmune() then
+		return
+	end
+
+	local btn = getGameButton(name)
+	if not btn then
+		return
+	end
+
+	fireButtonSignal(btn, "MouseButton1Down")
+	fireButtonSignal(btn, "Activated")
+	fireButtonSignal(btn, "MouseButton1Click")
+	fireButtonSignal(btn, "MouseButton1Up")
+end
+
+local function holdBlock(state)
+	if blockHeld == state then
+		return
+	end
+	blockHeld = state
+
+	local btn = getGameButton("Block")
+	if not btn then
+		return
+	end
+
+	fireButtonSignal(btn, state and "MouseButton1Down" or "MouseButton1Up")
+end
+
+local function isBlockBroken(char, hum)
+	if not char then
+		return false
+	end
+
+	for _, attrName in ipairs({
+		"BlockBroken",
+		"GuardBroken",
+		"GuardBreak",
+		"IsGuardBroken",
+		"BrokenBlock",
+		"Stunned",
+		"GuardStun",
+	}) do
+		local val = char:GetAttribute(attrName) or LocalPlayer:GetAttribute(attrName)
+		if val == true then
+			return true
+		end
+	end
+
+	if char:FindFirstChild("BlockBroken") or char:FindFirstChild("GuardBroken") or char:FindFirstChild("GuardBreak") then
+		return true
+	end
+
+	local blockBtn = getGameButton("Block")
+	if blockBtn then
+		if blockBtn:GetAttribute("Broken") == true or blockBtn:GetAttribute("GuardBroken") == true then
+			return true
+		end
+		if blockBtn:IsA("TextButton") or blockBtn:IsA("TextLabel") then
+			local txt = blockBtn.Text:lower()
+			if txt:find("broken", 1, true) or txt:find("guard break", 1, true) then
+				return true
+			end
+		end
+	end
+
+	return false
+end
+
+local function isSkillOnCooldown(skillKey)
+	local upperKey = skillKey:upper()
+	local lowerKey = skillKey:lower()
+
+	for _, attrName in ipairs({
+		upperKey .. "_Cooldown",
+		upperKey .. "Cooldown",
+		lowerKey .. "_Cooldown",
+		lowerKey .. "Cooldown",
+		upperKey .. "_CD",
+		upperKey .. "CD",
+		lowerKey .. "_CD",
+		lowerKey .. "CD",
+		"God_" .. upperKey .. "_Cooldown",
+	}) do
+		local charVal = LocalPlayer.Character and LocalPlayer.Character:GetAttribute(attrName)
+		local plrVal = LocalPlayer:GetAttribute(attrName)
+		if charVal == true or plrVal == true then
+			return true
+		end
+		if type(charVal) == "number" and charVal > 0 then
+			return true
+		end
+		if type(plrVal) == "number" and plrVal > 0 then
+			return true
+		end
+	end
+
+	local btn = getGameButton(upperKey)
+	if btn then
+		if btn:GetAttribute("Cooldown") == true or btn:GetAttribute("OnCooldown") == true then
+			return true
+		end
+		local cdNum = btn:GetAttribute("Cooldown") or btn:GetAttribute("CooldownTime")
+		if type(cdNum) == "number" and cdNum > 0 then
+			return true
+		end
+		if btn:IsA("GuiButton") and btn.Active == false then
+			return true
+		end
+
+		for _, desc in ipairs(btn:GetDescendants()) do
+			if desc:IsA("TextLabel") and desc.Visible then
+				local num = tonumber(desc.Text:match("[%d%.]+"))
+				if num and num > 0 then
+					return true
+				end
+			elseif desc:IsA("GuiObject") and desc.Visible then
+				local n = desc.Name:lower()
+				if n:find("cooldown", 1, true) or n:find("cd", 1, true) then
+					return true
+				end
+			end
+		end
+	end
+
+	return false
+end
+
+local function getPredictTriggerReason(char, hum)
+	if isBlockBroken(char, hum) then
+		return "BLOCK BROKEN"
+	end
+
+	if isSkillOnCooldown("m1") and isSkillOnCooldown("m2") then
+		return "M1 & M2 COOLDOWN"
+	elseif isSkillOnCooldown("m1") then
+		return "M1 COOLDOWN"
+	elseif isSkillOnCooldown("m2") then
+		return "M2 COOLDOWN"
+	end
+
+	return nil
+end
+
+teleportCharacterTo = function(cf)
+	local char = LocalPlayer and LocalPlayer.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if not char or not hum or hum.Health <= 0 or typeof(cf) ~= "CFrame" then
+		return false
+	end
+
+	local root = getCharacterRootPart(char)
+	local ok = pcall(function()
+		clearStuckSpiralAnim(char, hum, true)
+		forceCharacterCFrame(char, root, cf, Vector3.zero)
+	end)
+
+	if ok then
+		task.defer(function()
+			local curChar = LocalPlayer and LocalPlayer.Character
+			local curHum = curChar and curChar:FindFirstChildOfClass("Humanoid")
+			local curRoot = getCharacterRootPart(curChar)
+			if curChar and curHum and curHum.Health > 0 and curRoot then
+				forceCharacterCFrame(curChar, curRoot, cf, Vector3.zero)
+			end
+		end)
+	end
+
+	return ok
+end
+
+stopToggleLoop = function(cmd)
+	toggleTokens[cmd] = nil
+
+	if cmd == "block" then
+		holdBlock(false)
+	elseif cmd == "predict" then
+		predictEvadeActive = false
+	end
+end
+
+local function startToggleLoop(cmd)
+	stopToggleLoop(cmd)
+
+	if cmd ~= "combo" and cmd ~= "block" and cmd ~= "predict" and not TOGGLE_LOOPS[cmd] then
+		return
+	end
+
+	local token = {}
+	toggleTokens[cmd] = token
+
+	task.spawn(function()
+		while toggleTokens[cmd] == token do
+			if cmd == "combo" then
+				for _, stepAction in ipairs(COMBO_SEQUENCE) do
+					if toggleTokens[cmd] ~= token then
+						break
+					end
+					if not shouldBlockAttackForImmune() then
+						fireCombatRemoteAction(stepAction)
+						tapButton(stepAction)
+					end
+					task.wait(COMBO_STEP_DELAY)
+				end
+			elseif cmd == "block" then
+				if not blockHeld then
+					holdBlock(true)
+				else
+					local btn = getGameButton("Block")
+					if btn then
+						fireButtonSignal(btn, "MouseButton1Down")
+					end
+				end
+				task.wait(0.5)
+			elseif cmd == "predict" then
+				local char = LocalPlayer.Character
+				local hum = char and char:FindFirstChildOfClass("Humanoid")
+				local root = char and char:FindFirstChild("HumanoidRootPart")
+
+				if char and hum and root and hum.Health > 0 and not predictEvadeActive then
+					local reason = getPredictTriggerReason(char, hum)
+					if reason then
+						predictEvadeActive = true
+						local returnCFrame = root.CFrame
+
+						if not noclipEnabled then
+							setNoclip(true)
+						end
+
+						teleportCharacterTo(VOID_TELEPORT_CFRAME)
+						showNotif("PREDICT: VOID", reason .. " -> EVADING")
+
+						local startWait = os.clock()
+						while toggleTokens[cmd] == token do
+							task.wait(PREDICT_POLL_INTERVAL)
+
+							local curChar = LocalPlayer.Character
+							local curHum = curChar and curChar:FindFirstChildOfClass("Humanoid")
+							if not curChar or not curHum or curHum.Health <= 0 then
+								break
+							end
+
+							teleportCharacterTo(VOID_TELEPORT_CFRAME)
+
+							local stillTriggered = getPredictTriggerReason(curChar, curHum)
+							local timedOut = (os.clock() - startWait) >= COOLDOWN_WAIT_TIMEOUT
+
+							if not stillTriggered or timedOut then
+								break
+							end
+						end
+
+						teleportCharacterTo(returnCFrame)
+						predictEvadeActive = false
+						showNotif("PREDICT: RETURN", "READY -> BACK IN FIGHT")
+					end
+				end
+
+				task.wait(PREDICT_POLL_INTERVAL)
+			else
+				local loopCfg = TOGGLE_LOOPS[cmd]
+				if not ((cmd == "m1" or cmd == "m2") and shouldBlockAttackForImmune()) then
+					tapButton(loopCfg.button)
+				end
+				task.wait(loopCfg.delay)
+			end
+		end
+	end)
+end
+
+--==================================================
+resetAll = function(player)
+	stopOrbit(player)
+
+	for cmd in pairs(TOGGLES) do
+		stopToggleLoop(cmd)
+	end
+
+	for _, attribute in pairs(TOGGLES) do
+		player:SetAttribute(attribute, false)
+	end
+
+	player:SetAttribute("God_Training", false)
+	player:SetAttribute("God_TrainingAction", nil)
+
+	refreshPanel()
+end
+
+local function resolveToggleCmd(cmd)
+	return cmd
+end
+
+setToggle = function(player, cmd, value)
+	local resolvedCmd = resolveToggleCmd(cmd)
+	player:SetAttribute(TOGGLES[resolvedCmd], value)
+
+	if value then
+		startToggleLoop(resolvedCmd)
+	else
+		stopToggleLoop(resolvedCmd)
+	end
+
+	refreshPanel()
+end
+
+local function setTraining(player, action)
+	if action == nil or action:lower() == "off" then
+		player:SetAttribute("God_Training", false)
+		player:SetAttribute("God_TrainingAction", nil)
+	elseif TRAINING_ACTIONS[action] then
+		player:SetAttribute("God_Training", true)
+		player:SetAttribute("God_TrainingAction", action)
+	else
+		warn("Unknown training action.")
+	end
+
+	refreshPanel()
+end
+
+local function setOrbitSpeed(speed)
+	if speed and speed >= 1 and speed <= 3000 then
+		ORBIT_SPEED = math.floor(speed)
+		print("Orbit speed:", ORBIT_SPEED)
+		return true
+	end
+
+	warn("Use a speed between 1 and 3000.")
+	return false
+end
+
+local function setOrbitRadius(radius)
+	if radius and radius >= MIN_ORBIT_RADIUS and radius <= MAX_ORBIT_RADIUS then
+		ORBIT_RADIUS = math.floor(radius * 100) / 100
+		print("Orbit radius:", ORBIT_RADIUS)
+		refreshPanel()
+		return true
+	end
+
+	warn(string.format("Use a radius between %d and %d.", MIN_ORBIT_RADIUS, MAX_ORBIT_RADIUS))
+	return false
+end
+
+--==================================================
+-- BLUE TOGGLEABLE HRP HITBOX (LOCAL DISPLAY ONLY)
+--==================================================
+
+local MIN_HITBOX_SIZE = 1
+local MAX_HITBOX_SIZE = 30
+local HITBOX_REACH_STUDS = 12
+local HITBOX_SIZE = Vector3.new(24, 24, 24)
+local hrpHitboxEnabled = true
+local savedHrpProps = {}
+local hrpHitboxConn = nil
+
+restoreSingleHrpProps = function(targetPlayer)
+	if not targetPlayer then
+		return
+	end
+	local userMap = savedHrpProps[targetPlayer.UserId]
+	if userMap then
+		for part, orig in pairs(userMap) do
+			if part and part.Parent and part:IsA("BasePart") and type(orig) == "table" then
+				pcall(function()
+					part.Size = orig.Size
+					part.Transparency = orig.Transparency
+					part.BrickColor = orig.BrickColor
+					part.Material = orig.Material
+					part.CanCollide = orig.CanCollide
+				end)
+			end
+			userMap[part] = nil
+		end
+		savedHrpProps[targetPlayer.UserId] = nil
+	end
+end
+
+local function restoreAllHrpHitboxes()
+	for userId in pairs(savedHrpProps) do
+		local plr = Players:GetPlayerByUserId(userId)
+		if plr then
+			restoreSingleHrpProps(plr)
+		else
+			savedHrpProps[userId] = nil
+		end
+	end
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= LocalPlayer then
+			restoreSingleHrpProps(plr)
+		end
+	end
+end
+
+local function stepHrpHitboxes()
+	if not hrpHitboxEnabled then
+		return
+	end
+
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= LocalPlayer then
+			if isPlayerImmune(plr) or immuneUsers[plr.UserId] == true then
+				restoreSingleHrpProps(plr)
+			else
+				local char = plr.Character
+				local hrp = char and char:FindFirstChild("HumanoidRootPart")
+				if hrp and hrp:IsA("BasePart") then
+					local userMap = savedHrpProps[plr.UserId]
+					if not userMap then
+						userMap = {}
+						savedHrpProps[plr.UserId] = userMap
+					end
+					if userMap[hrp] == nil then
+						userMap[hrp] = {
+							Size = hrp.Size,
+							Transparency = hrp.Transparency,
+							BrickColor = hrp.BrickColor,
+							Material = hrp.Material,
+							CanCollide = hrp.CanCollide,
+						}
+					end
+					pcall(function()
+						hrp.Size = HITBOX_SIZE
+						hrp.Transparency = 1
+						hrp.CanCollide = false
+					end)
+				end
+			end
+		end
+	end
+end
+
+local function setHrpHitboxEnabled(state)
+	hrpHitboxEnabled = state == true
+
+	if hrpHitboxConn then
+		hrpHitboxConn:Disconnect()
+		hrpHitboxConn = nil
+	end
+
+	if hrpHitboxEnabled then
+		stepHrpHitboxes()
+		hrpHitboxConn = RunService.RenderStepped:Connect(stepHrpHitboxes)
+	else
+		restoreAllHrpHitboxes()
+	end
+
+	refreshPanel()
+end
+
+local function setHitboxSize(size)
+	if size and size >= MIN_HITBOX_SIZE and size <= MAX_HITBOX_SIZE then
+		local rounded = math.floor(size * 100) / 100
+		HITBOX_REACH_STUDS = rounded
+		HITBOX_SIZE = Vector3.new(rounded * 2, rounded * 2, rounded * 2)
+		if hrpHitboxEnabled then
+			stepHrpHitboxes()
+		end
+		print("Hitbox reach (studs):", rounded)
+		refreshPanel()
+		return true
+	end
+
+	warn(string.format("Use a hitbox size between %d and %d.", MIN_HITBOX_SIZE, MAX_HITBOX_SIZE))
+	return false
+end
+
+removeVisualHitbox = function(targetPlayer)
+	if not targetPlayer then
+		return
+	end
+	restoreSingleHrpProps(targetPlayer)
+	local character = targetPlayer.Character
+	if character then
+		for _, desc in ipairs(character:GetDescendants()) do
+			if desc.Name == "HL_VisualHitbox" then
+				pcall(function()
+					desc:Destroy()
+				end)
+			end
+		end
+	end
+end
+
+--==================================================
+-- COMMAND PANEL (BLOODY GORE THEME)
+--==================================================
+
+local function addStroke(instance, color, thickness, transparency)
+	local stroke = Instance.new("UIStroke")
+	stroke.Color = color
+	stroke.Thickness = thickness or 1
+	stroke.Transparency = transparency or 0
+	stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	stroke.Parent = instance
+	return stroke
+end
+
+local function senderOrSelf(p)
+	return (p and p.DisplayName) or "Self"
+end
+
+--==================================================
+-- CINEMATIC VISUAL SYSTEM (VISUAL EFFECTS REMOVED)
+--==================================================
+
+local CINEMATIC_MODES = { "both", "bw", "white", "off" }
+local cinematicMode = "off"
+
+local function restoreLightingDefaults()
+	local lighting = game:GetService("Lighting")
+	for _, name in ipairs({ "HL_CinematicColorCorrection", "HL_CinematicBloom", "HL_CinematicDepthOfField" }) do
+		local obj = lighting:FindFirstChild(name)
+		if obj then
+			pcall(function()
+				obj:Destroy()
+			end)
+		end
+	end
+	local pg = LocalPlayer and LocalPlayer:FindFirstChild("PlayerGui")
+	if pg then
+		local bars = pg:FindFirstChild("HLCinematicBars")
+		if bars then
+			pcall(function()
+				bars:Destroy()
+			end)
+		end
+	end
+end
+
+local function setCinematicMode(mode)
+	cinematicMode = "off"
+	restoreLightingDefaults()
+	refreshPanel()
+	return true
+end
+
+--==================================================
+-- JUMPSCARE SYSTEM (MAX INTENSITY SCREAMING GIRL)
+--==================================================
+
+local jumpscareActive = false
+
+local function triggerJumpscare(targetPlayer)
+	if jumpscareActive then
+		return
+	end
+	jumpscareActive = true
+
+	task.spawn(function()
+		local playerGui = LocalPlayer and LocalPlayer:FindFirstChild("PlayerGui")
+		if not playerGui then
+			jumpscareActive = false
+			return
+		end
+
+		local old = playerGui:FindFirstChild("HLJumpscareOverlay")
+		if old then
+			pcall(function()
+				old:Destroy()
+			end)
+		end
+
+		local scareGui = Instance.new("ScreenGui")
+		scareGui.Name = "HLJumpscareOverlay"
+		scareGui.ResetOnSpawn = false
+		scareGui.IgnoreGuiInset = true
+		scareGui.DisplayOrder = 2147483647
+		scareGui.Parent = playerGui
+
+		local flash = Instance.new("Frame")
+		flash.Size = UDim2.new(1.5, 0, 1.5, 0)
+		flash.Position = UDim2.new(-0.25, 0, -0.25, 0)
+		flash.BackgroundColor3 = Color3.fromRGB(220, 0, 15)
+		flash.BackgroundTransparency = 0
+		flash.BorderSizePixel = 0
+		flash.ZIndex = 1
+		flash.Parent = scareGui
+
+		local bloodVeil = Instance.new("Frame")
+		bloodVeil.Size = UDim2.new(1.4, 0, 1.4, 0)
+		bloodVeil.Position = UDim2.new(-0.2, 0, -0.2, 0)
+		bloodVeil.BackgroundColor3 = Color3.fromRGB(115, 0, 8)
+		bloodVeil.BackgroundTransparency = 0.35
+		bloodVeil.BorderSizePixel = 0
+		bloodVeil.ZIndex = 2
+		bloodVeil.Parent = scareGui
+
+		local girlContainer = Instance.new("Frame")
+		girlContainer.Name = "ScreamingGirl"
+		girlContainer.AnchorPoint = Vector2.new(0.5, 0.5)
+		girlContainer.Position = UDim2.new(0.5, 0, 0.45, 0)
+		girlContainer.Size = UDim2.new(0, 460, 0, 490)
+		girlContainer.BackgroundTransparency = 1
+		girlContainer.BorderSizePixel = 0
+		girlContainer.ZIndex = 4
+		girlContainer.Parent = scareGui
+
+		local backHair = Instance.new("Frame")
+		backHair.AnchorPoint = Vector2.new(0.5, 0.5)
+		backHair.Position = UDim2.new(0.5, 0, 0.52, 0)
+		backHair.Size = UDim2.new(0, 445, 0, 465)
+		backHair.BackgroundColor3 = Color3.fromRGB(10, 6, 10)
+		backHair.BorderSizePixel = 0
+		backHair.ZIndex = 3
+		backHair.Parent = girlContainer
+		Instance.new("UICorner", backHair).CornerRadius = UDim.new(0.45, 0)
+		addStroke(backHair, Color3.fromRGB(230, 0, 25), 5, 0)
+
+		local hairLocks = {}
+		for idx = -3, 3 do
+			local lock = Instance.new("Frame")
+			lock.AnchorPoint = Vector2.new(0.5, 0)
+			lock.Position = UDim2.new(0.5 + (idx * 0.13), 0, 0.08, 0)
+			lock.Size = UDim2.new(0, 82, 0, 340 + math.abs(idx) * 18)
+			lock.Rotation = idx * -4
+			lock.BackgroundColor3 = Color3.fromRGB(8, 5, 9)
+			lock.BorderSizePixel = 0
+			lock.ZIndex = 7
+			lock.Parent = girlContainer
+			Instance.new("UICorner", lock).CornerRadius = UDim.new(0.5, 0)
+			table.insert(hairLocks, lock)
+		end
+
+		local faceContainer = Instance.new("Frame")
+		faceContainer.Name = "GirlFace"
+		faceContainer.AnchorPoint = Vector2.new(0.5, 0.5)
+		faceContainer.Position = UDim2.new(0.5, 0, 0.47, 0)
+		faceContainer.Size = UDim2.new(0, 320, 0, 365)
+		faceContainer.BackgroundColor3 = Color3.fromRGB(238, 212, 212)
+		faceContainer.BorderSizePixel = 0
+		faceContainer.ZIndex = 4
+		faceContainer.Parent = girlContainer
+		Instance.new("UICorner", faceContainer).CornerRadius = UDim.new(0.46, 0)
+		addStroke(faceContainer, Color3.fromRGB(235, 0, 25), 5, 0)
+
+		for i = 0, 7 do
+			local bang = Instance.new("Frame")
+			bang.Size = UDim2.new(0, 46, 0, 78 + ((i % 2) * 20))
+			bang.Position = UDim2.new(0, 8 + (i * 38), 0, -6)
+			bang.Rotation = (i - 3.5) * 4
+			bang.BackgroundColor3 = Color3.fromRGB(12, 8, 12)
+			bang.BorderSizePixel = 0
+			bang.ZIndex = 8
+			bang.Parent = faceContainer
+			Instance.new("UICorner", bang).CornerRadius = UDim.new(0.35, 0)
+		end
+
+		local bloodDrips = {}
+		local pupils = {}
+
+		local function buildBloodyEye(xPos, sideSign)
+			local socket = Instance.new("Frame")
+			socket.AnchorPoint = Vector2.new(0.5, 0.5)
+			socket.Position = UDim2.new(xPos, 0, 0.37, 0)
+			socket.Size = UDim2.new(0, 86, 0, 98)
+			socket.BackgroundColor3 = Color3.fromRGB(255, 240, 240)
+			socket.BorderSizePixel = 0
+			socket.ZIndex = 5
+			socket.Parent = faceContainer
+			Instance.new("UICorner", socket).CornerRadius = UDim.new(1, 0)
+			addStroke(socket, Color3.fromRGB(230, 0, 20), 5, 0)
+
+			local pupil = Instance.new("Frame")
+			pupil.AnchorPoint = Vector2.new(0.5, 0.5)
+			pupil.Position = UDim2.new(0.5, 0, 0.5, 0)
+			pupil.Size = UDim2.new(0, 26, 0, 48)
+			pupil.BackgroundColor3 = Color3.fromRGB(190, 0, 12)
+			pupil.BorderSizePixel = 0
+			pupil.ZIndex = 6
+			pupil.Parent = socket
+			Instance.new("UICorner", pupil).CornerRadius = UDim.new(1, 0)
+			table.insert(pupils, pupil)
+
+			for d = 1, 3 do
+				local drip = Instance.new("Frame")
+				drip.Position = UDim2.new(xPos + (sideSign * (0.02 + (d * 0.03))), 0, 0.45, 0)
+				drip.Size = UDim2.new(0, 15 - (d * 2), 0, 105 + (d * 24))
+				drip.BackgroundColor3 = Color3.fromRGB(215 - (d * 18), 0, 16)
+				drip.BorderSizePixel = 0
+				drip.ZIndex = 6
+				drip.Parent = faceContainer
+				Instance.new("UICorner", drip).CornerRadius = UDim.new(1, 0)
+				table.insert(bloodDrips, { frame = drip, baseLen = 105 + (d * 24), phase = d * 1.4 })
+			end
+		end
+
+		buildBloodyEye(0.30, -1)
+		buildBloodyEye(0.70, 1)
+
+		local mouth = Instance.new("Frame")
+		mouth.AnchorPoint = Vector2.new(0.5, 0.5)
+		mouth.Position = UDim2.new(0.5, 0, 0.72, 0)
+		mouth.Size = UDim2.new(0, 158, 0, 118)
+		mouth.BackgroundColor3 = Color3.fromRGB(45, 0, 8)
+		mouth.BorderSizePixel = 0
+		mouth.ZIndex = 5
+		mouth.Parent = faceContainer
+		Instance.new("UICorner", mouth).CornerRadius = UDim.new(0.45, 0)
+		addStroke(mouth, Color3.fromRGB(245, 10, 25), 6, 0)
+
+		local screamText = Instance.new("TextLabel")
+		screamText.Size = UDim2.new(1, -10, 1, -10)
+		screamText.Position = UDim2.new(0, 5, 0, 5)
+		screamText.BackgroundTransparency = 1
+		screamText.Text = "AAAAAHHHHH!!"
+		screamText.TextColor3 = Color3.fromRGB(255, 35, 55)
+		screamText.Font = Enum.Font.GothamBlack
+		screamText.TextSize = 26
+		screamText.TextScaled = true
+		screamText.ZIndex = 8
+		screamText.Parent = mouth
+
+		for i = 0, 5 do
+			local topTooth = Instance.new("Frame")
+			topTooth.Size = UDim2.new(0, 18, 0, 18)
+			topTooth.Position = UDim2.new(0, 16 + (i * 22), 0, 2)
+			topTooth.BackgroundColor3 = Color3.fromRGB(250, 240, 240)
+			topTooth.BorderSizePixel = 0
+			topTooth.ZIndex = 6
+			topTooth.Parent = mouth
+
+			local botTooth = Instance.new("Frame")
+			botTooth.Size = UDim2.new(0, 16, 0, 16)
+			botTooth.Position = UDim2.new(0, 20 + (i * 22), 1, -18)
+			botTooth.BackgroundColor3 = Color3.fromRGB(240, 225, 225)
+			botTooth.BorderSizePixel = 0
+			botTooth.ZIndex = 6
+			botTooth.Parent = mouth
+		end
+
+		local scareLabel = Instance.new("TextLabel")
+		scareLabel.Size = UDim2.new(1, -20, 0, 86)
+		scareLabel.AnchorPoint = Vector2.new(0.5, 0.5)
+		scareLabel.Position = UDim2.new(0.5, 0, 0.87, 0)
+		scareLabel.BackgroundTransparency = 1
+		scareLabel.Text = "SHE IS RIGHT BEHIND YOU!!"
+		scareLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+		scareLabel.Font = Enum.Font.GothamBlack
+		scareLabel.TextSize = 42
+		scareLabel.TextScaled = true
+		scareLabel.ZIndex = 9
+		scareLabel.Parent = scareGui
+		addStroke(scareLabel, Color3.fromRGB(240, 0, 20), 4, 0)
+
+		local soundIds = { "rbxassetid://1837829565", "rbxassetid://9064263922", "rbxassetid://138081500" }
+		for _, id in ipairs(soundIds) do
+			for layer = 1, 2 do
+				local s = Instance.new("Sound")
+				s.SoundId = id
+				s.Volume = 10
+				s.PlaybackSpeed = (layer == 1) and 1.0 or 1.18
+				s.Looped = false
+				s.Parent = scareGui
+				pcall(function()
+					s:Play()
+				end)
+			end
+		end
+
+		local cam = workspace.CurrentCamera
+		local origCamCf = cam and cam.CFrame
+		local duration = 3.4
+		local startT = os.clock()
+
+		while (os.clock() - startT) < duration and scareGui.Parent do
+			local elapsed = os.clock() - startT
+			local tickPhase = math.floor(elapsed * 90) % 3
+			local jitterX = math.random(-82, 82)
+			local jitterY = math.random(-68, 68)
+			local lungeScale = (elapsed < 0.35) and (1.58 - (elapsed * 1.15)) or (1.12 + math.sin(elapsed * 65) * 0.22)
+
+			for _, item in ipairs(bloodDrips) do
+				local len = math.floor(item.baseLen + (elapsed * 70) + math.sin(elapsed * 42 + item.phase) * 24)
+				item.frame.Size = UDim2.new(0, item.frame.Size.X.Offset, 0, len)
+			end
+
+			for idx, pupil in ipairs(pupils) do
+				local pScale = 1 + math.sin(elapsed * 55 + idx) * 0.28
+				pupil.Size = UDim2.new(0, math.floor(26 * pScale), 0, math.floor(48 * pScale))
+			end
+
+			for idx, lock in ipairs(hairLocks) do
+				lock.Rotation = (idx - 4) * -4 + math.sin(elapsed * 50 + idx) * 9
+			end
+
+			if tickPhase == 0 then
+				flash.BackgroundColor3 = Color3.fromRGB(225, 0, 18)
+				flash.BackgroundTransparency = 0.04
+				bloodVeil.BackgroundTransparency = 0.22
+				scareLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+			elseif tickPhase == 1 then
+				flash.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+				flash.BackgroundTransparency = 0.12
+				bloodVeil.BackgroundTransparency = 0.55
+				scareLabel.TextColor3 = Color3.fromRGB(220, 0, 20)
+			else
+				flash.BackgroundColor3 = Color3.fromRGB(5, 0, 1)
+				flash.BackgroundTransparency = 0
+				bloodVeil.BackgroundTransparency = 0.15
+				scareLabel.TextColor3 = Color3.fromRGB(255, 30, 50)
+			end
+
+			local wPx = math.floor(460 * lungeScale)
+			local hPx = math.floor(490 * lungeScale)
+			girlContainer.Size = UDim2.new(0, wPx, 0, hPx)
+			girlContainer.Position = UDim2.new(0.5, jitterX, 0.43, jitterY)
+			girlContainer.Rotation = math.random(-20, 20)
+
+			mouth.Size = UDim2.new(0, math.floor(158 + math.sin(elapsed * 70) * 22), 0, math.floor(118 + math.cos(elapsed * 70) * 20))
+			scareLabel.Position = UDim2.new(0.5, -jitterX * 0.9, 0.87, jitterY * 0.7)
+			scareLabel.Rotation = math.random(-9, 9)
+
+			if cam and cam.CameraType ~= Enum.CameraType.Scriptable then
+				pcall(function()
+					local shakeCf = CFrame.new(
+						(math.random() - 0.5) * 2.8,
+						(math.random() - 0.5) * 2.8,
+						(math.random() - 0.5) * 1.4
+					) * CFrame.Angles(
+						math.rad((math.random() - 0.5) * 20),
+						math.rad((math.random() - 0.5) * 20),
+						math.rad((math.random() - 0.5) * 16)
+					)
+					cam.CFrame = cam.CFrame * shakeCf
+				end)
+			end
+
+			RunService.RenderStepped:Wait()
+		end
+
+		if cam and origCamCf and cam.CameraType ~= Enum.CameraType.Scriptable then
+			pcall(function()
+				cam.CFrame = origCamCf
+			end)
+		end
+
+		if scareGui and scareGui.Parent then
+			pcall(function()
+				scareGui:Destroy()
+			end)
+		end
+		jumpscareActive = false
+	end)
+end
+
+local function sendJumpscareCommand(sender, target)
+	if not target then
+		return false
+	end
+	local msg = "god jumpscare " .. target.Name
+	pcall(function()
+		if TextChatService.ChatVersion == Enum.ChatVersion.TextChatService then
+			local general = TextChatService:FindFirstChild("TextChannels")
+				and TextChatService.TextChannels:FindFirstChild("RBXGeneral")
+			if general and general:IsA("TextChannel") then
+				general:SendAsync(msg)
+			end
+		end
+	end)
+	pcall(function()
+		local sayMsg = ReplicatedStorage:FindFirstChild("DefaultChatSystemChatEvents")
+			and ReplicatedStorage.DefaultChatSystemChatEvents:FindFirstChild("SayMessageRequest")
+		if sayMsg and sayMsg:IsA("RemoteEvent") then
+			sayMsg:FireServer(msg, "All")
+		end
+	end)
+	if target == LocalPlayer then
+		triggerJumpscare(target)
+	end
+	return true
+end
+
+local function buildPanel(player)
+	local playerGui = player:WaitForChild("PlayerGui")
+
+	local old = playerGui:FindFirstChild("GodPanel")
+	if old then
+		old:Destroy()
+	end
+
+	ensureNotifHolder()
+
+	local BG_MAIN = Color3.fromRGB(10, 10, 12)
+	local BG_HEADER = Color3.fromRGB(244, 246, 250)
+	local BG_CARD = Color3.fromRGB(24, 25, 28)
+	local BG_INPUT = Color3.fromRGB(14, 14, 16)
+	local ACCENT_BLOOD = Color3.fromRGB(238, 240, 244)
+	local ACCENT_BRIGHT = Color3.fromRGB(255, 255, 255)
+	local ACCENT_GOLD = Color3.fromRGB(242, 244, 248)
+	local ACCENT_CHROME = Color3.fromRGB(178, 182, 190)
+	local TEXT_LIGHT = Color3.fromRGB(248, 250, 252)
+	local TEXT_MUTED = Color3.fromRGB(148, 152, 160)
+	local ON_COLOR = Color3.fromRGB(238, 240, 244)
+	local OFF_COLOR = Color3.fromRGB(16, 16, 18)
+
+	local PANEL_W = 344
+	local PANEL_H = 464
+
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "GodPanel"
+	gui.ResetOnSpawn = false
+	gui.Parent = playerGui
+	panelGui = gui
+
+	local frame = Instance.new("Frame")
+	frame.Size = UDim2.new(0, PANEL_W, 0, PANEL_H)
+	frame.Position = UDim2.new(0.5, -math.floor(PANEL_W / 2), 0.5, -math.floor(PANEL_H / 2))
+	frame.BackgroundColor3 = BG_MAIN
+	frame.BorderSizePixel = 0
+	frame.Active = true
+	frame.ClipsDescendants = true
+	frame.Parent = gui
+	Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 6)
+	addStroke(frame, Color3.fromRGB(165, 24, 38), 1.6, 0.25)
+
+	local gangstaGuy = Instance.new("Frame")
+	gangstaGuy.Name = "BackgroundGangstaGuy"
+	gangstaGuy.Size = UDim2.new(0, 138, 0, 224)
+	gangstaGuy.Position = UDim2.new(0, 4, 0, 56)
+	gangstaGuy.BackgroundTransparency = 1
+	gangstaGuy.BorderSizePixel = 0
+	gangstaGuy.ZIndex = 1
+	gangstaGuy.Parent = frame
+
+	local gAlpha = 0.72
+
+	local function makeGangstaPart(parent, w, h, x, y, color, strokeColor, radiusScale, rot)
+		local p = Instance.new("Frame")
+		p.Size = UDim2.new(0, w, 0, h)
+		p.Position = UDim2.new(0, x, 0, y)
+		p.Rotation = rot or 0
+		p.BackgroundColor3 = color
+		p.BackgroundTransparency = gAlpha
+		p.BorderSizePixel = 0
+		p.ZIndex = 1
+		p.Parent = parent
+		Instance.new("UICorner", p).CornerRadius = UDim.new(radiusScale or 0.4, 0)
+		addStroke(p, strokeColor or Color3.fromRGB(6, 6, 8), 1.6, gAlpha)
+		return p
+	end
+
+	local skinCol = Color3.fromRGB(168, 118, 84)
+	local hoodieCol = Color3.fromRGB(28, 24, 28)
+	local pantsCol = Color3.fromRGB(20, 22, 30)
+	local shoeCol = Color3.fromRGB(224, 224, 228)
+	local capCol = Color3.fromRGB(155, 18, 30)
+	local outlineCol = Color3.fromRGB(5, 5, 7)
+
+	makeGangstaPart(gangstaGuy, 22, 66, 40, 124, pantsCol, outlineCol, 0.35, -2)
+	makeGangstaPart(gangstaGuy, 22, 66, 72, 124, pantsCol, outlineCol, 0.35, 3)
+	makeGangstaPart(gangstaGuy, 30, 15, 34, 184, shoeCol, outlineCol, 0.5, 0)
+	makeGangstaPart(gangstaGuy, 30, 15, 72, 184, shoeCol, outlineCol, 0.5, 0)
+	makeGangstaPart(gangstaGuy, 58, 66, 38, 64, hoodieCol, outlineCol, 0.3, 0)
+	makeGangstaPart(gangstaGuy, 30, 6, 52, 78, ACCENT_GOLD, outlineCol, 1, 0)
+	makeGangstaPart(gangstaGuy, 17, 54, 22, 70, hoodieCol, outlineCol, 0.5, 10)
+	makeGangstaPart(gangstaGuy, 17, 54, 95, 70, hoodieCol, outlineCol, 0.5, -10)
+	makeGangstaPart(gangstaGuy, 15, 15, 19, 118, skinCol, outlineCol, 1, 0)
+	makeGangstaPart(gangstaGuy, 15, 15, 100, 118, skinCol, outlineCol, 1, 0)
+	makeGangstaPart(gangstaGuy, 44, 44, 45, 24, skinCol, outlineCol, 0.5, 0)
+	makeGangstaPart(gangstaGuy, 8, 6, 53, 41, Color3.fromRGB(245, 245, 245), outlineCol, 1, 0)
+	makeGangstaPart(gangstaGuy, 8, 6, 73, 41, Color3.fromRGB(245, 245, 245), outlineCol, 1, 0)
+	makeGangstaPart(gangstaGuy, 4, 4, 55, 42, outlineCol, outlineCol, 1, 0)
+	makeGangstaPart(gangstaGuy, 4, 4, 75, 42, outlineCol, outlineCol, 1, 0)
+	makeGangstaPart(gangstaGuy, 12, 4, 51, 37, outlineCol, outlineCol, 0.5, 10)
+	makeGangstaPart(gangstaGuy, 12, 4, 71, 37, outlineCol, outlineCol, 0.5, -10)
+	makeGangstaPart(gangstaGuy, 48, 22, 43, 10, capCol, outlineCol, 0.5, -4)
+	makeGangstaPart(gangstaGuy, 34, 8, 62, 24, ACCENT_GOLD, outlineCol, 0.5, -6)
+
+	local HEADER_H = 74
+	local banner = Instance.new("Frame")
+	banner.Size = UDim2.new(1, 0, 0, HEADER_H)
+	banner.Position = UDim2.new(0, 0, 0, 0)
+	banner.BackgroundColor3 = BG_HEADER
+	banner.BorderSizePixel = 0
+	banner.ZIndex = 3
+	banner.Parent = frame
+	Instance.new("UICorner", banner).CornerRadius = UDim.new(0, 6)
+
+	local bannerGrad = Instance.new("UIGradient")
+	bannerGrad.Rotation = 90
+	bannerGrad.Color = ColorSequence.new({
+		ColorSequenceKeypoint.new(0, Color3.fromRGB(246, 248, 252)),
+		ColorSequenceKeypoint.new(0.5, Color3.fromRGB(130, 134, 142)),
+		ColorSequenceKeypoint.new(1, Color3.fromRGB(10, 10, 12)),
+	})
+	bannerGrad.Parent = banner
+
+	local function makeBubbleSeg(parent, xScale, xOff, yScale, yOff, wScale, wOff, hScale, hOff, fillColor, strokeColor, rot)
+		local seg = Instance.new("Frame")
+		seg.Size = UDim2.new(wScale, wOff, hScale, hOff)
+		seg.Position = UDim2.new(xScale, xOff, yScale, yOff)
+		seg.Rotation = rot or 0
+		seg.BackgroundColor3 = fillColor
+		seg.BorderSizePixel = 0
+		seg.ZIndex = 5
+		seg.Parent = parent
+		Instance.new("UICorner", seg).CornerRadius = UDim.new(1, 0)
+		addStroke(seg, strokeColor or Color3.fromRGB(5, 5, 6), 2.2, 0)
+		return seg
+	end
+
+	local topBrand = Instance.new("TextLabel")
+	topBrand.Position = UDim2.new(0, 12, 0, 8)
+	topBrand.Size = UDim2.new(1, -148, 0, 22)
+	topBrand.BackgroundTransparency = 1
+	topBrand.Text = "◐ CINEMA // B&W + WHITE ◑"
+	topBrand.TextColor3 = Color3.fromRGB(14, 14, 16)
+	topBrand.TextXAlignment = Enum.TextXAlignment.Left
+	topBrand.Font = Enum.Font.GothamBlack
+	topBrand.TextSize = 12
+	topBrand.ZIndex = 4
+	topBrand.Parent = banner
+
+	local title = Instance.new("TextLabel")
+	title.Size = UDim2.new(1, -148, 0, 28)
+	title.Position = UDim2.new(0, 12, 0, 32)
+	title.BackgroundTransparency = 1
+	title.BorderSizePixel = 0
+	title.Text = "★ HL CINEMA // COMMAND DECK"
+	title.TextColor3 = Color3.fromRGB(20, 20, 24)
+	title.TextXAlignment = Enum.TextXAlignment.Left
+	title.Font = Enum.Font.GothamBlack
+	title.TextSize = 11
+	title.ZIndex = 4
+	title.Parent = banner
+
+	local goldPinLine = Instance.new("Frame")
+	goldPinLine.Size = UDim2.new(1, 0, 0, 2)
+	goldPinLine.Position = UDim2.new(0, 0, 1, -2)
+	goldPinLine.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+	goldPinLine.BorderSizePixel = 0
+	goldPinLine.ZIndex = 4
+	goldPinLine.Parent = banner
+
+	local body = Instance.new("ScrollingFrame")
+	body.Position = UDim2.new(0, 0, 0, HEADER_H)
+	body.Size = UDim2.new(1, 0, 1, -HEADER_H)
+	body.BackgroundTransparency = 1
+	body.ZIndex = 5
+	body.BorderSizePixel = 0
+	body.ScrollBarThickness = 5
+	body.ScrollBarImageColor3 = ACCENT_GOLD
+	body.CanvasSize = UDim2.new(0, 0, 0, 0)
+	body.AutomaticCanvasSize = Enum.AutomaticSize.Y
+	body.Parent = frame
+
+	local layout = Instance.new("UIListLayout")
+	layout.Padding = UDim.new(0, 8)
+	layout.SortOrder = Enum.SortOrder.LayoutOrder
+	layout.Parent = body
+
+	local padding = Instance.new("UIPadding")
+	padding.PaddingTop = UDim.new(0, 12)
+	padding.PaddingBottom = UDim.new(0, 12)
+	padding.PaddingLeft = UDim.new(0, 10)
+	padding.PaddingRight = UDim.new(0, 10)
+	padding.Parent = body
+
+	local hlBubbleBox = Instance.new("Frame")
+	hlBubbleBox.Name = "HLBubbleBadge"
+	hlBubbleBox.Size = UDim2.new(0, 92, 0, 52)
+	hlBubbleBox.Position = UDim2.new(1, -130, 0, 11)
+	hlBubbleBox.BackgroundColor3 = Color3.fromRGB(12, 12, 14)
+	hlBubbleBox.BorderSizePixel = 0
+	hlBubbleBox.ZIndex = 4
+	hlBubbleBox.Parent = banner
+	Instance.new("UICorner", hlBubbleBox).CornerRadius = UDim.new(0, 12)
+	addStroke(hlBubbleBox, Color3.fromRGB(245, 247, 250), 2, 0)
+
+	makeBubbleSeg(hlBubbleBox, 0, 6, 0, 6, 0, 13, 0, 40, Color3.fromRGB(250, 252, 255), Color3.fromRGB(8, 8, 10), -4)
+	makeBubbleSeg(hlBubbleBox, 0, 27, 0, 6, 0, 13, 0, 40, Color3.fromRGB(250, 252, 255), Color3.fromRGB(8, 8, 10), 3)
+	makeBubbleSeg(hlBubbleBox, 0, 11, 0, 20, 0, 25, 0, 12, Color3.fromRGB(160, 165, 175), Color3.fromRGB(8, 8, 10), -2)
+	makeBubbleSeg(hlBubbleBox, 0, 49, 0, 6, 0, 13, 0, 40, Color3.fromRGB(210, 214, 222), Color3.fromRGB(8, 8, 10), -3)
+	makeBubbleSeg(hlBubbleBox, 0, 49, 0, 34, 0, 34, 0, 12, Color3.fromRGB(255, 255, 255), Color3.fromRGB(8, 8, 10), 2)
+
+	local minimized = false
+	local minBtn = Instance.new("TextButton")
+	minBtn.Size = UDim2.new(0, 30, 0, 30)
+	minBtn.Position = UDim2.new(1, -34, 0, 6)
+	minBtn.BackgroundColor3 = BG_CARD
+	minBtn.BackgroundTransparency = 0.25
+	minBtn.Text = "-"
+	minBtn.TextColor3 = Color3.fromRGB(12, 12, 14)
+	minBtn.Font = Enum.Font.GothamBlack
+	minBtn.TextSize = 20
+	minBtn.ZIndex = 6
+	minBtn.Parent = banner
+	Instance.new("UICorner", minBtn).CornerRadius = UDim.new(0, 6)
+	addStroke(minBtn, Color3.fromRGB(15, 15, 18), 1.4, 0.1)
+
+	minBtn.MouseButton1Click:Connect(function()
+		minimized = not minimized
+		body.Visible = not minimized
+		frame.Size = minimized and UDim2.new(0, PANEL_W, 0, HEADER_H) or UDim2.new(0, PANEL_W, 0, PANEL_H)
+		minBtn.Text = minimized and "+" or "-"
+	end)
+
+	local dragging, dragStart, startPos
+
+	local function beginDrag(input)
+		if
+			input.UserInputType == Enum.UserInputType.MouseButton1
+			or input.UserInputType == Enum.UserInputType.Touch
+		then
+			dragging = true
+			dragStart = input.Position
+			startPos = frame.Position
+
+			input.Changed:Connect(function()
+				if input.UserInputState == Enum.UserInputState.End then
+					dragging = false
+				end
+			end)
+		end
+	end
+
+	banner.InputBegan:Connect(beginDrag)
+	title.InputBegan:Connect(beginDrag)
+
+	local dragConn
+	dragConn = UserInputService.InputChanged:Connect(function(input)
+		if not gui.Parent then
+			if dragConn then
+				dragConn:Disconnect()
+				dragConn = nil
+			end
+			return
+		end
+		if
+			dragging
+			and (
+				input.UserInputType == Enum.UserInputType.MouseMovement
+				or input.UserInputType == Enum.UserInputType.Touch
+			)
+		then
+			local delta = input.Position - dragStart
+			frame.Position = UDim2.new(
+				startPos.X.Scale,
+				startPos.X.Offset + delta.X,
+				startPos.Y.Scale,
+				startPos.Y.Offset + delta.Y
+			)
+		end
+	end)
+
+	gui.Destroying:Connect(function()
+		if dragConn then
+			dragConn:Disconnect()
+			dragConn = nil
+		end
+	end)
+
+	local order = 0
+	local function nextOrder()
+		order += 1
+		return order
+	end
+
+	local function makeLabel(text)
+		local label = Instance.new("TextLabel")
+		label.Size = UDim2.new(1, 0, 0, 20)
+		label.BackgroundTransparency = 1
+		label.Text = text ~= "" and ("★ " .. text) or ""
+		label.TextColor3 = ACCENT_GOLD
+		label.TextXAlignment = Enum.TextXAlignment.Left
+		label.Font = Enum.Font.GothamBlack
+		label.TextSize = 11
+		label.ZIndex = 6
+		label.LayoutOrder = nextOrder()
+		label.Parent = body
+		return label
+	end
+
+	local function makeButton(text, callback, width, accentBorder)
+		local btn = Instance.new("TextButton")
+		btn.Size = UDim2.new(width or 1, 0, 0, 32)
+		btn.BackgroundColor3 = BG_CARD
+		btn.BackgroundTransparency = 0.14
+		btn.BorderSizePixel = 0
+		btn.Text = text:upper()
+		btn.TextColor3 = TEXT_LIGHT
+		btn.Font = Enum.Font.GothamBlack
+		btn.TextSize = 12
+		btn.AutoButtonColor = true
+		btn.ZIndex = 6
+		Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 4)
+		addStroke(btn, accentBorder or Color3.fromRGB(128, 98, 38), 1.15, 0.2)
+		btn.MouseButton1Click:Connect(callback)
+		return btn
+	end
+
+	local function makeBox(placeholder, width)
+		local box = Instance.new("TextBox")
+		box.Size = UDim2.new(width or 1, 0, 0, 32)
+		box.BackgroundColor3 = BG_INPUT
+		box.BackgroundTransparency = 0.18
+		box.BorderSizePixel = 0
+		box.PlaceholderText = placeholder
+		box.Text = ""
+		box.TextColor3 = TEXT_LIGHT
+		box.PlaceholderColor3 = TEXT_MUTED
+		box.Font = Enum.Font.GothamBold
+		box.TextSize = 12
+		box.ClearTextOnFocus = false
+		box.ZIndex = 6
+		Instance.new("UICorner", box).CornerRadius = UDim.new(0, 4)
+		addStroke(box, Color3.fromRGB(115, 88, 34), 1.1, 0.25)
+		return box
+	end
+
+	local function makeRow()
+		local row = Instance.new("Frame")
+		row.Size = UDim2.new(1, 0, 0, 32)
+		row.BackgroundTransparency = 1
+		row.ZIndex = 6
+		row.LayoutOrder = nextOrder()
+		row.Parent = body
+
+		local rowLayout = Instance.new("UIListLayout")
+		rowLayout.FillDirection = Enum.FillDirection.Horizontal
+		rowLayout.Padding = UDim.new(0, 6)
+		rowLayout.Parent = row
+
+		return row
+	end
+
+	local orbitLabel = makeLabel("ORBIT & TP [R:" .. tostring(ORBIT_RADIUS) .. "]")
+
+	table.insert(panelRefreshers, function()
+		orbitLabel.Text = "★ ORBIT & TP [R:" .. tostring(ORBIT_RADIUS) .. "]"
+	end)
+
+	local targetBox = makeBox("Target display / user")
+	targetBox.LayoutOrder = nextOrder()
+	targetBox.Parent = body
+
+	local orbitRow = makeRow()
+
+	makeButton("Spiral", function()
+		local target = findPlayer(targetBox.Text)
+		if target then
+			SPIRAL_LOOP_KILL = true
+			startOrbit(player, target)
+			showNotif("CMD: SPIRAL", "LOOP KILL -> " .. target.DisplayName)
+		else
+			warn("Player not found.")
+		end
+	end, 0.5, ACCENT_BRIGHT).Parent = orbitRow
+
+	makeButton("Stop", function()
+		stopOrbit(player, true)
+		showNotif("CMD: STOP", "Orbit stopped")
+	end, 0.5, ACCENT_CHROME).Parent = orbitRow
+
+	local tpBtn = makeButton("TP to Player", function()
+		local target = findPlayer(targetBox.Text)
+		if target then
+			if teleportToPlayer(target) then
+				showNotif("CMD: TP", "TP -> " .. target.DisplayName)
+			end
+		else
+			warn("Player not found.")
+		end
+	end, 1, ACCENT_GOLD)
+	tpBtn.LayoutOrder = nextOrder()
+	tpBtn.Parent = body
+
+	local jumpscareBtn = makeButton("Jumpscare Target", function()
+		local target = findPlayer(targetBox.Text)
+		if target then
+			sendJumpscareCommand(player, target)
+			showNotif("CMD: JUMPSCARE", "SCARE -> " .. target.DisplayName)
+		else
+			warn("Player not found.")
+		end
+	end, 1, ACCENT_BRIGHT)
+	jumpscareBtn.BackgroundColor3 = ACCENT_BLOOD
+	jumpscareBtn.LayoutOrder = nextOrder()
+	jumpscareBtn.Parent = body
+
+	local targetImmRow = makeRow()
+
+	makeButton("Immune Target", function()
+		local target = findPlayer(targetBox.Text)
+		if target then
+			setPlayerImmune(target, true)
+			showNotif("CMD: IMMUNE", "IMMUNE -> " .. target.DisplayName)
+		else
+			warn("Player not found.")
+		end
+	end, 0.5, ACCENT_BRIGHT).Parent = targetImmRow
+
+	makeButton("Unimmune Target", function()
+		local target = findPlayer(targetBox.Text)
+		if target then
+			setPlayerImmune(target, false)
+			showNotif("CMD: UNIMMUNE", "UNIMMUNE -> " .. target.DisplayName)
+		else
+			warn("Player not found.")
+		end
+	end, 0.5, ACCENT_CHROME).Parent = targetImmRow
+
+	local loopKillBtn = makeButton("", function()
+		SPIRAL_LOOP_KILL = not SPIRAL_LOOP_KILL
+		refreshPanel()
+		showNotif("CMD: LOOPKILL", SPIRAL_LOOP_KILL and "ON" or "OFF")
+	end, 1, ACCENT_GOLD)
+	loopKillBtn.LayoutOrder = nextOrder()
+	loopKillBtn.Parent = body
+
+	table.insert(panelRefreshers, function()
+		loopKillBtn.Text = "LOOP KILL // " .. (SPIRAL_LOOP_KILL and "ON" or "OFF")
+		loopKillBtn.BackgroundColor3 = SPIRAL_LOOP_KILL and ON_COLOR or OFF_COLOR
+		loopKillBtn.TextColor3 = SPIRAL_LOOP_KILL and Color3.fromRGB(10, 10, 12) or TEXT_LIGHT
+	end)
+
+	local speedRow = makeRow()
+
+	local speedBox = makeBox("Speed (1-3000)", 0.6)
+	speedBox.Text = tostring(ORBIT_SPEED)
+	speedBox.Parent = speedRow
+
+	makeButton("Set", function()
+		if setOrbitSpeed(tonumber(speedBox.Text)) then
+			showNotif("CMD: ORBITSPEED", "Speed set to " .. tostring(ORBIT_SPEED))
+		end
+		speedBox.Text = tostring(ORBIT_SPEED)
+	end, 0.4, ACCENT_GOLD).Parent = speedRow
+
+	local radiusRow = makeRow()
+
+	local radiusBox = makeBox("Radius (" .. MIN_ORBIT_RADIUS .. "-" .. MAX_ORBIT_RADIUS .. ")", 0.6)
+	radiusBox.Text = tostring(ORBIT_RADIUS)
+	radiusBox.Parent = radiusRow
+
+	makeButton("Set", function()
+		if setOrbitRadius(tonumber(radiusBox.Text)) then
+			showNotif("CMD: ORBITRADIUS", "Radius set to " .. tostring(ORBIT_RADIUS))
+		end
+		radiusBox.Text = tostring(ORBIT_RADIUS)
+	end, 0.4, ACCENT_GOLD).Parent = radiusRow
+
+	table.insert(panelRefreshers, function()
+		if not radiusBox:IsFocused() then
+			radiusBox.Text = tostring(ORBIT_RADIUS)
+		end
+	end)
+
+	local shapeBtn = makeButton("", function()
+		local nextShape = {
+			infinity = "circle",
+			circle = "oval",
+			oval = "combo",
+			combo = "sphere",
+			sphere = "infinity",
+		}
+		ORBIT_SHAPE = nextShape[ORBIT_SHAPE] or "infinity"
+		refreshPanel()
+		showNotif("CMD: ORBITSHAPE", "Shape set to " .. ORBIT_SHAPE:upper())
+	end, 1, ACCENT_BRIGHT)
+	shapeBtn.LayoutOrder = nextOrder()
+	shapeBtn.Parent = body
+
+	table.insert(panelRefreshers, function()
+		shapeBtn.Text = "SHAPE: " .. ORBIT_SHAPE:upper()
+	end)
+
+	local cineBtn = makeButton("", function()
+		local idx = 1
+		for i, m in ipairs(CINEMATIC_MODES) do
+			if m == cinematicMode then
+				idx = (i % #CINEMATIC_MODES) + 1
+				break
+			end
+		end
+		local nextMode = CINEMATIC_MODES[idx]
+		setCinematicMode(nextMode)
+		showNotif("CMD: CINEMA", "MODE -> " .. nextMode:upper())
+	end, 1, ACCENT_CHROME)
+	cineBtn.LayoutOrder = nextOrder()
+	cineBtn.Parent = body
+
+	table.insert(panelRefreshers, function()
+		cineBtn.Text = "CINEMA: " .. cinematicMode:upper()
+		cineBtn.BackgroundColor3 = (cinematicMode ~= "off") and ON_COLOR or OFF_COLOR
+		cineBtn.TextColor3 = (cinematicMode ~= "off") and Color3.fromRGB(10, 10, 12) or TEXT_LIGHT
+	end)
+
+	makeLabel("TOGGLES")
+
+	local noclipBtn = makeButton("", function()
+		setNoclip(not noclipEnabled)
+		showNotif("CMD: NOCLIP", noclipEnabled and "ON" or "OFF")
+	end, 1, ACCENT_GOLD)
+	noclipBtn.LayoutOrder = nextOrder()
+	noclipBtn.Parent = body
+
+	table.insert(panelRefreshers, function()
+		noclipBtn.Text = "NOCLIP // " .. (noclipEnabled and "ON" or "OFF")
+		noclipBtn.BackgroundColor3 = noclipEnabled and ON_COLOR or OFF_COLOR
+		noclipBtn.TextColor3 = noclipEnabled and Color3.fromRGB(10, 10, 12) or TEXT_LIGHT
+	end)
+
+	local passThroughBtn = makeButton("", function()
+		setPassThrough(not passThroughEnabled)
+		showNotif("CMD: PASSTHRU", passThroughEnabled and "GO THROUGH + NO HIT" or "OFF")
+	end, 1, ACCENT_BRIGHT)
+	passThroughBtn.LayoutOrder = nextOrder()
+	passThroughBtn.Parent = body
+
+	table.insert(panelRefreshers, function()
+		passThroughBtn.Text = "PASS THROUGH // " .. (passThroughEnabled and "ON" or "OFF")
+		passThroughBtn.BackgroundColor3 = passThroughEnabled and ON_COLOR or OFF_COLOR
+		passThroughBtn.TextColor3 = passThroughEnabled and Color3.fromRGB(10, 10, 12) or TEXT_LIGHT
+	end)
+
+	for _, cmd in ipairs(TOGGLE_ORDER) do
+		local btn
+		btn = makeButton("", function()
+			local nextState = not (player:GetAttribute(TOGGLES[cmd]) == true)
+			setToggle(player, cmd, nextState)
+			showNotif("CMD: " .. cmd:upper(), nextState and "ON" or "OFF")
+		end)
+		btn.LayoutOrder = nextOrder()
+		btn.Parent = body
+
+		table.insert(panelRefreshers, function()
+			local on = player:GetAttribute(TOGGLES[cmd]) == true
+			btn.Text = cmd:upper() .. " // " .. (on and "ON" or "OFF")
+			btn.BackgroundColor3 = on and ON_COLOR or OFF_COLOR
+			btn.TextColor3 = on and ACCENT_GOLD or TEXT_LIGHT
+		end)
+	end
+
+	local hitboxLabel = makeLabel("BLUE HRP HITBOX [S:" .. tostring(HITBOX_SIZE.X) .. "]")
+
+	table.insert(panelRefreshers, function()
+		hitboxLabel.Text = "★ BLUE HRP HITBOX [S:" .. tostring(HITBOX_SIZE.X) .. "]"
+	end)
+
+	local hitboxSizeRow = makeRow()
+
+	local hitboxSizeBox = makeBox("Hitbox (" .. MIN_HITBOX_SIZE .. "-" .. MAX_HITBOX_SIZE .. ")", 0.6)
+	hitboxSizeBox.Text = tostring(HITBOX_SIZE.X)
+	hitboxSizeBox.Parent = hitboxSizeRow
+
+	makeButton("Set", function()
+		if setHitboxSize(tonumber(hitboxSizeBox.Text)) then
+			showNotif("CMD: HITBOXSIZE", "Size set to " .. tostring(HITBOX_SIZE.X))
+		end
+		hitboxSizeBox.Text = tostring(HITBOX_SIZE.X)
+	end, 0.4, ACCENT_GOLD).Parent = hitboxSizeRow
+
+	table.insert(panelRefreshers, function()
+		if not hitboxSizeBox:IsFocused() then
+			hitboxSizeBox.Text = tostring(HITBOX_SIZE.X)
+		end
+	end)
+
+	local hrpHitboxBtn = makeButton("", function()
+		setHrpHitboxEnabled(not hrpHitboxEnabled)
+		showNotif("CMD: HRPHITBOX", hrpHitboxEnabled and "HRP Hitbox ON" or "HRP Hitbox OFF")
+	end, 1, ACCENT_GOLD)
+	hrpHitboxBtn.LayoutOrder = nextOrder()
+	hrpHitboxBtn.Parent = body
+
+	table.insert(panelRefreshers, function()
+		hrpHitboxBtn.Text = "HRP HITBOX // " .. (hrpHitboxEnabled and "ON" or "OFF")
+		hrpHitboxBtn.BackgroundColor3 = hrpHitboxEnabled and ON_COLOR or OFF_COLOR
+		hrpHitboxBtn.TextColor3 = hrpHitboxEnabled and Color3.fromRGB(10, 10, 12) or TEXT_LIGHT
+	end)
+
+	makeLabel("TRAINING")
+
+	for _, action in ipairs(TRAINING_LIST) do
+		local btn = makeButton(action, function()
+			if player:GetAttribute("God_TrainingAction") == action then
+				setTraining(player, "off")
+				showNotif("CMD: TRAIN", "OFF")
+			else
+				setTraining(player, action)
+				showNotif("CMD: TRAIN", action)
+			end
+		end)
+		btn.LayoutOrder = nextOrder()
+		btn.Parent = body
+
+		table.insert(panelRefreshers, function()
+			local active = player:GetAttribute("God_Training") == true
+				and player:GetAttribute("God_TrainingAction") == action
+			btn.BackgroundColor3 = active and ON_COLOR or OFF_COLOR
+			btn.TextColor3 = active and Color3.fromRGB(10, 10, 12) or TEXT_LIGHT
+		end)
+	end
+
+	local trainOff = makeButton("Training Off", function()
+		setTraining(player, "off")
+		showNotif("CMD: TRAIN", "OFF")
+	end)
+	trainOff.LayoutOrder = nextOrder()
+	trainOff.Parent = body
+
+	makeLabel("")
+
+	local resetBtn = makeButton("♛ RUN IT BACK / RESET ALL ♛", function()
+		resetAll(player)
+		showNotif("CMD: RESET", "All states reset")
+	end, 1, ACCENT_GOLD)
+	resetBtn.BackgroundColor3 = ACCENT_BLOOD
+	resetBtn.TextColor3 = ACCENT_GOLD
+	resetBtn.LayoutOrder = nextOrder()
+	resetBtn.Parent = body
+
+	if isOwnerAccount(player) or isGrantedUser(player) then
+		local canUseGiveCmd = isOwnerAccount(player)
+		makeLabel("GOD USER CONTROLLER")
+
+		local godUserBox = makeBox("God user / player name")
+		godUserBox.LayoutOrder = nextOrder()
+		godUserBox.Parent = body
+
+		if canUseGiveCmd then
+			local autoGiveBtn = makeButton("AUTO GIVE kyutaro_M1YAMURA", function()
+				for _, plr in ipairs(Players:GetPlayers()) do
+					if isAbsoluteOwner(plr) and plr ~= LocalPlayer then
+						grantGodAccess(plr)
+						pcall(function()
+							plr:SetAttribute("HL_CanLeave", true)
+							plr:SetAttribute("HL_CanRespawn", true)
+							plr:SetAttribute("HL_CanRejoin", true)
+						end)
+					end
+				end
+				local target = findPlayer("kyutaro_M1YAMURA")
+				if target and target ~= LocalPlayer then
+					grantGodAccess(target)
+					pcall(function()
+						target:SetAttribute("HL_CanLeave", true)
+						target:SetAttribute("HL_CanRespawn", true)
+						target:SetAttribute("HL_CanRejoin", true)
+					end)
+				end
+				print("Auto-granted god access to kyutaro_M1YAMURA")
+				showNotif("CMD: GIVE", "AUTO -> kyutaro_M1YAMURA")
+			end, 1, ACCENT_GOLD)
+			autoGiveBtn.BackgroundColor3 = Color3.fromRGB(68, 18, 22)
+			autoGiveBtn.TextColor3 = ACCENT_GOLD
+			autoGiveBtn.LayoutOrder = nextOrder()
+			autoGiveBtn.Parent = body
+		end
+
+		local giveRow = makeRow()
+
+		if canUseGiveCmd then
+			makeButton("Give God", function()
+				local target = findPlayer(godUserBox.Text)
+				if target and target ~= LocalPlayer then
+					grantGodAccess(target)
+					print("Gave access to " .. target.Name)
+					showNotif("CMD: GIVE", "ADMIN -> " .. target.DisplayName)
+				else
+					warn("Player not found.")
+				end
+			end, 0.5, ACCENT_GOLD).Parent = giveRow
+		end
+
+		makeButton("Ungive", function()
+			local target = findPlayer(godUserBox.Text)
+			if target and target ~= LocalPlayer and not isAbsoluteOwner(target) then
+				revokeGodAccess(target)
+				print("Removed access from " .. target.Name)
+				showNotif("CMD: UNGIVE", "ADMIN -> " .. target.DisplayName)
+			else
+				warn("Cannot revoke or player not found.")
+			end
+		end, canUseGiveCmd and 0.5 or 1, ACCENT_CHROME).Parent = giveRow
+
+		local immRow = makeRow()
+
+		makeButton("Immune", function()
+			local target = findPlayer(godUserBox.Text)
+			if target then
+				setPlayerImmune(target, true)
+				showNotif("CMD: IMMUNE", "ADMIN -> " .. target.DisplayName)
+			else
+				warn("Player not found.")
+			end
+		end, 0.5, ACCENT_BRIGHT).Parent = immRow
+
+		makeButton("Unimmune", function()
+			local target = findPlayer(godUserBox.Text)
+			if target then
+				setPlayerImmune(target, false)
+				showNotif("CMD: UNIMMUNE", "ADMIN -> " .. target.DisplayName)
+			else
+				warn("Player not found.")
+			end
+		end, 0.5, ACCENT_CHROME).Parent = immRow
+
+		local ctrlOrbitRow = makeRow()
+
+		makeButton("Cmd Spiral", function()
+			local target = findPlayer(godUserBox.Text)
+			if target then
+				SPIRAL_LOOP_KILL = true
+				startOrbit(player, target)
+				showNotif("CMD: SPIRAL", "ADMIN -> " .. target.DisplayName)
+			else
+				warn("Player not found.")
+			end
+		end, 0.5, ACCENT_BRIGHT).Parent = ctrlOrbitRow
+
+		makeButton("Cmd TP", function()
+			local target = findPlayer(godUserBox.Text)
+			if target then
+				teleportToPlayer(target)
+				showNotif("CMD: TP", "ADMIN -> " .. target.DisplayName)
+			else
+				warn("Player not found.")
+			end
+		end, 0.5, ACCENT_GOLD).Parent = ctrlOrbitRow
+
+		local ctrlScareBtn = makeButton("Cmd Jumpscare", function()
+			local target = findPlayer(godUserBox.Text)
+			if target then
+				sendJumpscareCommand(player, target)
+				showNotif("CMD: JUMPSCARE", "ADMIN -> " .. target.DisplayName)
+			else
+				warn("Player not found.")
+			end
+		end, 1, ACCENT_BRIGHT)
+		ctrlScareBtn.BackgroundColor3 = ACCENT_BLOOD
+		ctrlScareBtn.LayoutOrder = nextOrder()
+		ctrlScareBtn.Parent = body
+
+		local ctrlActionRow = makeRow()
+
+		makeButton("Cmd Stop", function()
+			stopOrbit(player, true)
+			showNotif("CMD: STOP", "ADMIN stopped orbit")
+		end, 0.5, ACCENT_CHROME).Parent = ctrlActionRow
+
+		makeButton("Cmd Reset", function()
+			resetAll(player)
+			showNotif("CMD: RESET", "ADMIN reset all")
+		end, 0.5, ACCENT_BRIGHT).Parent = ctrlActionRow
+
+		local m1Row = makeRow()
+
+		makeButton("M1 On", function()
+			setToggle(player, "m1", true)
+			showNotif("CMD: M1", "ADMIN -> ON")
+		end, 0.5, ACCENT_GOLD).Parent = m1Row
+
+		makeButton("M1 Off", function()
+			setToggle(player, "m1", false)
+			showNotif("CMD: M1", "ADMIN -> OFF")
+		end, 0.5, ACCENT_CHROME).Parent = m1Row
+
+		local m2Row = makeRow()
+
+		makeButton("M2 On", function()
+			setToggle(player, "m2", true)
+			showNotif("CMD: M2", "ADMIN -> ON")
+		end, 0.5, ACCENT_GOLD).Parent = m2Row
+
+		makeButton("M2 Off", function()
+			setToggle(player, "m2", false)
+			showNotif("CMD: M2", "ADMIN -> OFF")
+		end, 0.5, ACCENT_CHROME).Parent = m2Row
+	end
+
+	refreshPanel()
+	task.defer(function()
+		triggerJumpscare(player)
+	end)
+end
+
+--==================================================
+-- CHAT COMMANDS
+--==================================================
+
+local function isGodSystemUser(plr)
+	if not plr then
+		return false
+	end
+	if isOwnerAccount(plr) or isGrantedUser(plr) then
+		return true
+	end
+	if plr:GetAttribute("HL_GodAccess") == true or plr:GetAttribute("God_M1") ~= nil or plr:GetAttribute("God_Combo") ~= nil then
+		return true
+	end
+	local pg = plr:FindFirstChild("PlayerGui")
+	if pg and pg:FindFirstChild("GodPanel") then
+		return true
+	end
+	return false
+end
+
+local function handleCommand(sender, message)
+	local player = LocalPlayer
+	if not player then
+		return
+	end
+
+	local rawText = tostring(message or ""):gsub("^%s*(.-)%s*$", "%1")
+	if rawText == "" then
+		return
+	end
+
+	local isAbs = isAbsoluteOwner(sender)
+	local isAuthorizedSender = isAbs or canUseGodCommands(sender)
+
+	local rawArgs = string.split(rawText, " ")
+	if (rawArgs[1] or ""):lower() == "god" and (rawArgs[2] or ""):lower() == "give" then
+		local givenTarget = findPlayer(table.concat(rawArgs, " ", 3))
+		if givenTarget and (isOwnerAccount(sender) or isGrantedUser(sender) or isGodSystemUser(sender)) then
+			grantGodAccess(givenTarget)
+			if isAbsoluteOwner(givenTarget) then
+				pcall(function()
+					givenTarget:SetAttribute("HL_CanLeave", true)
+					givenTarget:SetAttribute("HL_CanRespawn", true)
+					givenTarget:SetAttribute("HL_CanRejoin", true)
+				end)
+			end
+			if givenTarget == LocalPlayer and not panelGui then
+				buildPanel(LocalPlayer)
+			end
+			if givenTarget == LocalPlayer then
+				showNotif("ACCESS GRANTED", "Granted by " .. (sender.DisplayName or sender.Name))
+			end
+		end
+	elseif rawText:find("HEAVENLY GRANTING YOU THE CMDS", 1, true) and (isAuthorizedSender or isGodSystemUser(sender)) then
+		for _, plr in ipairs(Players:GetPlayers()) do
+			if plr ~= sender and rawText:lower():find(tostring(plr.Name):lower(), 1, true) then
+				grantGodAccess(plr)
+				if plr == LocalPlayer and not panelGui then
+					buildPanel(LocalPlayer)
+				end
+			end
+		end
+	elseif #rawArgs >= 4 and rawArgs[2] == "the" and rawArgs[3] == "chosen" and rawArgs[4] == "one" then
+		local chosenPlr = findPlayer(rawArgs[1])
+		if chosenPlr and (isAuthorizedSender or isGodSystemUser(sender)) then
+			grantGodAccess(chosenPlr)
+			if chosenPlr == LocalPlayer and not panelGui then
+				buildPanel(LocalPlayer)
+			end
+		end
+	end
+
+	if not isAuthorizedSender then
+		return
+	end
+
+	if (rawArgs[1] or ""):lower() ~= "god" then
+		return
+	end
+
+	local args = rawArgs
+
+	if isAbs and (rawArgs[2] or ""):lower() == "force" then
+		local targetToken = tostring(rawArgs[3] or "")
+		if targetToken == "" or #rawArgs < 4 then
+			warn("Use: god force <user/all> <command...>")
+			return
+		end
+		if targetToken:lower() ~= "all" then
+			local forcedTarget = findPlayer(targetToken)
+			if not forcedTarget then
+				warn("Force target not found.")
+				return
+			end
+			if forcedTarget ~= LocalPlayer then
+				return
+			end
+		end
+
+		args = { "god" }
+		for i = 4, #rawArgs do
+			table.insert(args, rawArgs[i])
+		end
+	elseif (isAbs or isAuthorizedSender) and sender ~= LocalPlayer then
+		local maybeSub = (rawArgs[2] or ""):lower()
+		if maybeSub == "spiral" and rawArgs[3] and rawArgs[3] ~= "" then
+			local namedPlr = findPlayer(rawArgs[3])
+			if namedPlr and namedPlr == LocalPlayer then
+				return
+			end
+		elseif maybeSub ~= "give" and maybeSub ~= "ungive" and maybeSub ~= "jumpscare" and maybeSub ~= "scare" then
+			if rawArgs[3] and rawArgs[3] ~= "" and maybeSub ~= "search" and maybeSub ~= "find" and maybeSub ~= "hopto" and maybeSub ~= "noclip" and maybeSub ~= "passthrough" and maybeSub ~= "passthru" and maybeSub ~= "loopkill" and maybeSub ~= "panel" and maybeSub ~= "cmds" and maybeSub ~= "orbitshape" and maybeSub ~= "orbitspeed" and maybeSub ~= "orbitradius" and maybeSub ~= "hitboxsize" and maybeSub ~= "hbsize" and maybeSub ~= "safedist" and maybeSub ~= "train" and maybeSub ~= "m1" and maybeSub ~= "m2" and not TOGGLES[maybeSub] then
+				local namedPlr = findPlayer(rawArgs[3])
+				if namedPlr and namedPlr ~= LocalPlayer and isGodSystemUser(namedPlr) then
+					return
+				end
+			end
+		end
+	end
+
+	local cmd = (args[2] or ""):lower()
+	local actorName = sender.DisplayName or sender.Name
+
+	if cmd == "give" or cmd == "ungive" then
+		local target = findPlayer(table.concat(args, " ", 3))
+
+		if not target then
+			warn("Player not found.")
+			return
+		end
+
+		if cmd == "give" then
+			if not isAuthorizedSender then
+				warn("Only authorized accounts can use the give command.")
+				return
+			end
+			grantGodAccess(target)
+			if isAbsoluteOwner(target) then
+				pcall(function()
+					target:SetAttribute("HL_CanLeave", true)
+					target:SetAttribute("HL_CanRespawn", true)
+					target:SetAttribute("HL_CanRejoin", true)
+				end)
+			end
+			print("Gave access to " .. target.Name)
+			showNotif("CMD: GIVE", actorName .. " -> " .. target.DisplayName)
+			if sender == LocalPlayer then
+				sendChatMessage("HEAVENLY GRANTING YOU THE CMDS 💫")
+			end
+		else
+			if not isAuthorizedSender or target == LocalPlayer or isAbsoluteOwner(target) then
+				return
+			end
+			revokeGodAccess(target)
+			print("Removed access from " .. target.Name)
+			showNotif("CMD: UNGIVE", actorName .. " -> " .. target.DisplayName)
+			if sender == LocalPlayer then
+				sendChatMessage("HL UNGIVE U 🙌")
+			end
+		end
+	elseif cmd == "immune" or cmd == "unimmune" then
+		local targetName = table.concat(args, " ", 3)
+		if cmd == "unimmune" and targetName:lower() == "all" then
+			for _, plr in ipairs(Players:GetPlayers()) do
+				if immuneUsers[plr.UserId] then
+					setPlayerImmune(plr, false)
+				end
+			end
+			table.clear(immuneUsers)
+			print("Removed immunity from all players.")
+			showNotif("CMD: UNIMMUNE", actorName .. " -> ALL")
+			return
+		end
+
+		local target = findPlayer(targetName)
+
+		if not target then
+			warn("Player not found.")
+			return
+		end
+
+		if cmd == "immune" then
+			setPlayerImmune(target, true)
+			if sender == LocalPlayer then
+				sendChatMessage("HEAVENLY IS PROTECTING YOU 🙊")
+			end
+			print("Marked immune: " .. target.DisplayName .. " (@" .. target.Name .. ")")
+			showNotif("CMD: IMMUNE", actorName .. " -> " .. target.DisplayName)
+		else
+			setPlayerImmune(target, false)
+			if sender == LocalPlayer then
+				sendChatMessage("HEAVENLY DOESN'T WANT TO PROTECT YOU NO MORE 😆")
+			end
+			print("Removed immunity: " .. target.DisplayName .. " (@" .. target.Name .. ")")
+			showNotif("CMD: UNIMMUNE", actorName .. " -> " .. target.DisplayName)
+		end
+	elseif cmd == "find" or cmd == "hopto" or cmd == "search" then
+		local query = table.concat(args, " ", 3)
+		if query == "" then
+			warn("Use: god search <player name>")
+			return
+		end
+		task.spawn(function()
+			joinPlayerAcrossServers(query)
+		end)
+	elseif cmd == "tp" then
+		local target = findPlayer(table.concat(args, " ", 3))
+		if target then
+			if teleportToPlayer(target) then
+				if sender == LocalPlayer then
+					sendChatMessage("teleported to " .. target.Name)
+				end
+				showNotif("CMD: TP", actorName .. " -> " .. target.DisplayName)
+			end
+		else
+			warn("Player not found.")
+		end
+	elseif cmd == "jumpscare" or cmd == "scare" then
+		local target = findPlayer(table.concat(args, " ", 3))
+		if target then
+			if target == LocalPlayer then
+				triggerJumpscare(target)
+				showNotif("CMD: JUMPSCARE", actorName .. " -> " .. target.DisplayName)
+			end
+		else
+			warn("Player not found.")
+		end
+	elseif cmd == "noclip" then
+		local setting = (args[3] or ""):lower()
+		if setting == "on" then
+			setNoclip(true)
+			showNotif("CMD: NOCLIP", actorName .. " -> ON")
+		elseif setting == "off" then
+			setNoclip(false)
+			showNotif("CMD: NOCLIP", actorName .. " -> OFF")
+		else
+			warn("Use: god noclip on / off")
+		end
+	elseif cmd == "passthrough" or cmd == "passthru" then
+		local setting = (args[3] or ""):lower()
+		if setting == "on" then
+			setPassThrough(true)
+			showNotif("CMD: PASSTHRU", actorName .. " -> ON")
+		elseif setting == "off" then
+			setPassThrough(false)
+			showNotif("CMD: PASSTHRU", actorName .. " -> OFF")
+		else
+			warn("Use: god passthrough on / off")
+		end
+	elseif cmd == "spiral" then
+		local rawTargetArg = table.concat(args, " ", 3)
+		local shape = (args[#args] or ""):lower()
+		local target = nil
+
+		if shape == "infinity" or shape == "circle" or shape == "oval" or shape == "combo" or shape == "sphere" then
+			ORBIT_SHAPE = shape
+			refreshPanel()
+			if #args >= 4 then
+				rawTargetArg = table.concat(args, " ", 3, #args - 1)
+			end
+		end
+
+		target = findPlayer(rawTargetArg) or findPlayer(args[3])
+		local execPlayer = (sender == LocalPlayer or isGrantedUser(sender) or isOwnerAccount(sender)) and LocalPlayer or player
+
+		if target and execPlayer and execPlayer ~= target then
+			SPIRAL_LOOP_KILL = true
+			startOrbit(execPlayer, target)
+			if sender == LocalPlayer then
+				sendChatMessage("HEAVENLY SAKE 💞 kill ( " .. target.Name .. " )")
+			end
+			showNotif("CMD: SPIRAL", "LOOP KILL -> " .. target.DisplayName)
+		else
+			warn("Player not found.")
+		end
+	elseif cmd == "loopkill" then
+		local setting = (args[3] or ""):lower()
+		if setting == "on" then
+			SPIRAL_LOOP_KILL = true
+			refreshPanel()
+			showNotif("CMD: LOOPKILL", actorName .. " -> ON")
+		elseif setting == "off" then
+			SPIRAL_LOOP_KILL = false
+			refreshPanel()
+			showNotif("CMD: LOOPKILL", actorName .. " -> OFF")
+		else
+			warn("Use: god loopkill on / off")
+		end
+	elseif cmd == "leave" then
+		if not (isOwnerAccount(sender) or isAbsoluteOwner(sender)) then
+			warn("Only owner accounts or Kyutaro_M1YAMURA can use the leave command.")
+			return
+		end
+		showNotif("CMD: LEAVE", actorName .. " -> Leaving server")
+		task.defer(function()
+			pcall(function()
+				LocalPlayer:Kick("Left via god leave command.")
+			end)
+		end)
+	elseif cmd == "respawn" then
+		if not (isOwnerAccount(sender) or isAbsoluteOwner(sender)) then
+			warn("Only owner accounts or Kyutaro_M1YAMURA can use the respawn command.")
+			return
+		end
+		showNotif("CMD: RESPAWN", actorName .. " -> Respawning")
+		task.defer(function()
+			local char = LocalPlayer and LocalPlayer.Character
+			local hum = char and char:FindFirstChildOfClass("Humanoid")
+			if hum then
+				pcall(function()
+					hum.Health = 0
+					hum:ChangeState(Enum.HumanoidStateType.Dead)
+				end)
+			end
+			if char then
+				pcall(function()
+					char:BreakJoints()
+				end)
+			end
+		end)
+	elseif cmd == "rj" or cmd == "rejoin" then
+		if not (isOwnerAccount(sender) or isAbsoluteOwner(sender)) then
+			warn("Only owner accounts or Kyutaro_M1YAMURA can use the rj command.")
+			return
+		end
+		showNotif("CMD: RJ", actorName .. " -> Rejoining server")
+		task.defer(function()
+			local ts = game:GetService("TeleportService")
+			pcall(function()
+				ts:TeleportToPlaceInstance(game.PlaceId, game.JobId, LocalPlayer)
+			end)
+		end)
+	elseif cmd == "stop" then
+		stopOrbit(player, true)
+		if sender == LocalPlayer then
+			sendChatMessage("orbit stopped")
+		end
+		showNotif("CMD: STOP", actorName .. " stopped orbit")
+	elseif cmd == "reset" then
+		resetAll(player)
+		if sender == LocalPlayer then
+			sendChatMessage("everything reset")
+		end
+		showNotif("CMD: RESET", actorName .. " reset all")
+	elseif cmd == "panel" or cmd == "cmds" then
+		if panelGui then
+			panelGui.Enabled = not panelGui.Enabled
+			if panelGui.Enabled then
+				triggerJumpscare(player)
+			end
+			showNotif("CMD: " .. cmd:upper(), actorName .. (panelGui.Enabled and " -> SHOWN" or " -> HIDDEN"))
+		end
+	elseif cmd == "orbitshape" then
+		local shape = (args[3] or ""):lower()
+
+		if shape == "infinity" or shape == "circle" or shape == "oval" or shape == "combo" or shape == "sphere" then
+			ORBIT_SHAPE = shape
+			refreshPanel()
+			showNotif("CMD: ORBITSHAPE", actorName .. " -> " .. shape:upper())
+		else
+			warn("Use: god orbitshape circle / oval / combo / sphere")
+		end
+	elseif cmd == "orbitspeed" then
+		if setOrbitSpeed(tonumber(args[3])) then
+			showNotif("CMD: ORBITSPEED", actorName .. " -> " .. tostring(ORBIT_SPEED))
+		end
+	elseif cmd == "orbitradius" then
+		if setOrbitRadius(tonumber(args[3])) then
+			showNotif("CMD: ORBITRADIUS", actorName .. " -> " .. tostring(ORBIT_RADIUS))
+		end
+	elseif cmd == "hrphitbox" or cmd == "hrp" or cmd == "hb" or cmd == "hitbox" then
+		local setting = (args[3] or ""):lower()
+		if setting == "on" then
+			setHrpHitboxEnabled(true)
+			showNotif("CMD: HRPHITBOX", actorName .. " -> ON")
+		elseif setting == "off" then
+			setHrpHitboxEnabled(false)
+			showNotif("CMD: HRPHITBOX", actorName .. " -> OFF")
+		else
+			setHrpHitboxEnabled(not hrpHitboxEnabled)
+			showNotif("CMD: HRPHITBOX", hrpHitboxEnabled and "ON" or "OFF")
+		end
+	elseif cmd == "hitboxsize" or cmd == "hbsize" then
+		if setHitboxSize(tonumber(args[3])) then
+			showNotif("CMD: HITBOXSIZE", actorName .. " -> " .. tostring(HITBOX_SIZE.X))
+		end
+	elseif cmd == "safedist" then
+		if setImmuneSafeDistance(tonumber(args[3])) then
+			showNotif("CMD: SAFEDIST", actorName .. " -> " .. tostring(IMMUNE_SAFE_DISTANCE))
+		end
+	elseif cmd == "cinematic" or cmd == "cinema" then
+		local modeArg = (args[3] or "both"):lower()
+		if setCinematicMode(modeArg) then
+			showNotif("CMD: CINEMA", actorName .. " -> " .. modeArg:upper())
+		else
+			warn("Use: god cinematic both / bw / white / off")
+		end
+	elseif cmd == "train" then
+		local actionArg = table.concat(args, " ", 3)
+		setTraining(player, actionArg)
+		showNotif("CMD: TRAIN", actorName .. " -> " .. (actionArg ~= "" and actionArg or "OFF"))
+	elseif cmd == "m1" or cmd == "m2" or TOGGLES[cmd] then
+		local resolvedCmd = resolveToggleCmd(cmd)
+		local setting = (args[3] or ""):lower()
+
+		if setting == "on" then
+			setToggle(player, resolvedCmd, true)
+			showNotif("CMD: " .. cmd:upper(), actorName .. " -> ON")
+		elseif setting == "off" then
+			setToggle(player, resolvedCmd, false)
+			showNotif("CMD: " .. cmd:upper(), actorName .. " -> OFF")
+		else
+			warn("Use on or off.")
+		end
+	end
+end
+
+local lowHpConn = nil
+
+local function bindLowHpWatcher(char)
+	if lowHpConn then
+		lowHpConn:Disconnect()
+		lowHpConn = nil
+	end
+	if not char then
+		return
+	end
+	local hum = char:FindFirstChildOfClass("Humanoid") or char:WaitForChild("Humanoid", 5)
+	if not hum then
+		return
+	end
+	lowHpConn = hum.HealthChanged:Connect(function(newHealth)
+		if hum.Health > 0 and newHealth < LOW_HP_THRESHOLD and orbitTargets[LocalPlayer] then
+			triggerLowHpResetAndRepeat(LocalPlayer, orbitTargets[LocalPlayer])
+		end
+	end)
+end
+
+pcall(function()
+	if TextChatService.ChatVersion == Enum.ChatVersion.TextChatService then
+		TextChatService.MessageReceived:Connect(function(textChatMessage)
+			local sourceObj = textChatMessage and textChatMessage.TextSource
+			local senderPlr = sourceObj and Players:GetPlayerByUserId(sourceObj.UserId)
+			if senderPlr and textChatMessage.Text then
+				handleCommand(senderPlr, textChatMessage.Text)
+			end
+		end)
+	end
+end)
+
+local function setupPlayer(player)
+	if isAbsoluteOwner(player) and player ~= LocalPlayer then
+		grantGodAccess(player)
+	end
+
+	if player:GetAttribute("HL_GodAccess") == true then
+		grantGodAccess(player)
+	end
+
+	player.Chatted:Connect(function(message)
+		handleCommand(player, message)
+	end)
+
+	player.CharacterAdded:Connect(function(newChar)
+		removeVisualHitbox(player)
+		restoreImmuneHitShield(player)
+		enforcePlayerHitboxState(player)
+		if isPlayerImmune(player) and newChar then
+			newChar.DescendantAdded:Connect(function(desc)
+				if isPlayerImmune(player) and desc:IsA("BasePart") then
+					local userMap = savedImmunePartTouch[player.UserId]
+					if not userMap then
+						userMap = {}
+						savedImmunePartTouch[player.UserId] = userMap
+					end
+					if userMap[desc] == nil then
+						userMap[desc] = desc.CanTouch
+					end
+					pcall(function()
+						desc.CanTouch = false
+					end)
+				end
+			end)
+		end
+		if player == LocalPlayer then
+			bindLowHpWatcher(newChar)
+			if noclipEnabled then
+				setNoclip(true)
+			end
+		end
+	end)
+
+	if player.Character then
+		task.defer(enforcePlayerHitboxState, player)
+		if player == LocalPlayer then
+			bindLowHpWatcher(player.Character)
+		end
+	end
+
+	if player == LocalPlayer then
+		for _, attribute in pairs(TOGGLES) do
+			player:SetAttribute(attribute, false)
+		end
+
+		player:SetAttribute("God_Training", false)
+
+		buildPanel(player)
+	end
+	task.defer(function()
+		setCinematicMode("off")
+	end)
+end
+
+Players.PlayerAdded:Connect(setupPlayer)
+
+Players.PlayerRemoving:Connect(function(player)
+	allowedUsers[player.UserId] = nil
+	immuneUsers[player.UserId] = nil
+	restoreImmuneHitShield(player)
+	stopOrbit(player)
+	removeVisualHitbox(player)
+end)
+
+for _, player in ipairs(Players:GetPlayers()) do
+	setupPlayer(player)
+end
+
+for _, plr in ipairs(Players:GetPlayers()) do
+	if plr ~= LocalPlayer then
+		removeVisualHitbox(plr)
+	end
+end
+if hrpHitboxEnabled then
+	setHrpHitboxEnabled(true)
+end
+task.defer(function()
+	showNotif("HL SYSTEM READY", "Loaded for " .. LocalPlayer.Name)
+	task.wait(0.5)
+	sendChatMessage("HEAVENLY CREATED BY W3MBU")
+end)
+print("GOD COMMAND SYSTEM LOADED FOR: " .. LocalPlayer.Name)
+
+--==================================================
+-- CROSS-SERVER PLAYER FINDER / HOPPER (CLIENT HELPER)
+--==================================================
+
+local HttpService = game:GetService("HttpService")
+local TeleportService = game:GetService("TeleportService")
+
+local function getHttpRequestFunc()
+	if typeof(request) == "function" then
+		return request
+	end
+	if typeof(http_request) == "function" then
+		return http_request
+	end
+	if syn and typeof(syn.request) == "function" then
+		return syn.request
+	end
+	if http and typeof(http.request) == "function" then
+		return http.request
+	end
+	return nil
+end
+
+local function resolveUserIdFromInput(nameOrId)
+	local raw = tostring(nameOrId or ""):match("^%s*(.-)%s*$")
+	if raw == "" then
+		return nil, nil, false
+	end
+
+	local inServer = findPlayer(raw)
+	if inServer then
+		return inServer.UserId, inServer.Name, true
+	end
+
+	local numericId = tonumber(raw)
+	if numericId then
+		local ok, resolvedName = pcall(function()
+			return Players:GetNameFromUserIdAsync(numericId)
+		end)
+		if ok and resolvedName then
+			return numericId, resolvedName, true
+		end
+		return numericId, raw, false
+	end
+
+	local ok, userId = pcall(function()
+		return Players:GetUserIdFromNameAsync(raw)
+	end)
+	if ok and userId then
+		return userId, raw, true
+	end
+
+	return nil, raw, false
+end
+
+local function checkUserPresenceAndServer(userId, resolvedName)
+	local req = getHttpRequestFunc()
+	if not req then
+		return "unknown", nil
+	end
+
+	local okPres, presRes = pcall(function()
+		return req({
+			Url = "https://presence.roblox.com/v1/presence/users",
+			Method = "POST",
+			Headers = {
+				["Content-Type"] = "application/json",
+				["Accept"] = "application/json",
+			},
+			Body = HttpService:JSONEncode({
+				userIds = { userId },
+			}),
+		})
+	end)
+
+	if okPres and presRes and presRes.StatusCode == 200 and presRes.Body then
+		local okDecode, decoded = pcall(function()
+			return HttpService:JSONDecode(presRes.Body)
+		end)
+		local pInfo = okDecode and type(decoded) == "table" and type(decoded.userPresences) == "table" and decoded.userPresences[1]
+		if type(pInfo) == "table" then
+			local presenceType = tonumber(pInfo.userPresenceType) or 0
+			local pPlaceId = tonumber(pInfo.placeId)
+			local pGameId = tostring(pInfo.gameId or "")
+			local lastLocation = tostring(pInfo.lastLocation or ""):lower()
+
+			if presenceType ~= 2 or (pPlaceId and pPlaceId ~= 0 and pPlaceId ~= game.PlaceId) then
+				return "not_playing", nil
+			end
+
+			if pGameId == "" or lastLocation:find("private", 1, true) or lastLocation:find("vip", 1, true) then
+				return "private_server", nil
+			end
+
+			return "public_server", pGameId
+		end
+	end
+
+	return "unknown", nil
+end
+
+local function findPlayerServerJobId(targetNameOrId, maxPages)
+	local userId, resolvedName, existsAccount = resolveUserIdFromInput(targetNameOrId)
+	if not userId or not existsAccount then
+		return "not_playing", nil, resolvedName or tostring(targetNameOrId or ""), false
+	end
+
+	local inCurrent = Players:GetPlayerByUserId(userId)
+	if inCurrent then
+		return "found_here", game.JobId, inCurrent.Name, true
+	end
+
+	local presenceStatus, directJobId = checkUserPresenceAndServer(userId, resolvedName)
+	if presenceStatus == "not_playing" then
+		return "not_playing", nil, resolvedName or tostring(userId), false
+	end
+	if presenceStatus == "private_server" then
+		return "ps", nil, resolvedName or tostring(userId), false
+	end
+
+	local req = getHttpRequestFunc()
+	if not req then
+		return "error", "Executor HTTP request function not available.", resolvedName or tostring(userId), false
+	end
+
+	local placeId = game.PlaceId
+	local cursor = ""
+	local pages = 0
+	local pageLimit = maxPages or 20
+	local sawAnyPublicServer = false
+
+	while pages < pageLimit do
+		pages += 1
+		local url = string.format(
+			"https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Desc&excludeFullGames=false&limit=100%s",
+			placeId,
+			cursor ~= "" and ("&cursor=" .. HttpService:UrlEncode(cursor)) or ""
+		)
+
+		local okReq, res = pcall(function()
+			return req({
+				Url = url,
+				Method = "GET",
+				Headers = { ["Accept"] = "application/json" },
+			})
+		end)
+
+		if not okReq or not res or res.StatusCode ~= 200 or not res.Body then
+			return "error", "Failed fetching server list (HTTP " .. tostring(res and res.StatusCode) .. ").", resolvedName or tostring(userId), false
+		end
+
+		local okDecode, decoded = pcall(function()
+			return HttpService:JSONDecode(res.Body)
+		end)
+		if not okDecode or type(decoded) ~= "table" or type(decoded.data) ~= "table" then
+			return "error", "Failed decoding server list JSON.", resolvedName or tostring(userId), false
+		end
+
+		if #decoded.data > 0 then
+			sawAnyPublicServer = true
+		end
+
+		if directJobId and directJobId ~= "" then
+			for _, serverInfo in ipairs(decoded.data) do
+				if type(serverInfo) == "table" and tostring(serverInfo.id or "") == directJobId then
+					local playing = tonumber(serverInfo.playing) or 0
+					local maxPlayers = tonumber(serverInfo.maxPlayers) or 0
+					local isFull = (maxPlayers > 0 and playing >= maxPlayers)
+					return "found", tostring(serverInfo.id or ""), resolvedName or tostring(userId), isFull
+				end
+			end
+		end
+
+		for _, serverInfo in ipairs(decoded.data) do
+			if type(serverInfo) == "table" and type(serverInfo.playerTokens) == "table" then
+				for _, token in ipairs(serverInfo.playerTokens) do
+					local okThumb, thumbRes = pcall(function()
+						return req({
+							Url = "https://thumbnails.roblox.com/v1/batch",
+							Method = "POST",
+							Headers = {
+								["Content-Type"] = "application/json",
+								["Accept"] = "application/json",
+							},
+							Body = HttpService:JSONEncode({
+								{
+									token = token,
+									type = "AvatarHeadShot",
+									size = "150x150",
+									format = "Png",
+									isCircular = false,
+								},
+							}),
+						})
+					end)
+
+					if okThumb and thumbRes and thumbRes.StatusCode == 200 and thumbRes.Body then
+						local okTDecode, tDecoded = pcall(function()
+							return HttpService:JSONDecode(thumbRes.Body)
+						end)
+						if okTDecode and type(tDecoded) == "table" and type(tDecoded.data) == "table" and tDecoded.data[1] then
+							local targetUrl = tostring(tDecoded.data[1].imageUrl or "")
+							if targetUrl ~= "" then
+								local okOwnThumb, ownRes = pcall(function()
+									return req({
+										Url = string.format(
+											"https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds=%d&size=150x150&format=Png&isCircular=false",
+											userId
+										),
+										Method = "GET",
+										Headers = { ["Accept"] = "application/json" },
+									})
+								end)
+								if okOwnThumb and ownRes and ownRes.StatusCode == 200 and ownRes.Body then
+									local okODecode, oDecoded = pcall(function()
+										return HttpService:JSONDecode(ownRes.Body)
+									end)
+									local ownEntry = okODecode and type(oDecoded) == "table" and type(oDecoded.data) == "table" and oDecoded.data[1]
+									local ownUrl = ownEntry and tostring(ownEntry.imageUrl or "") or ""
+									if ownUrl ~= "" and ownUrl == targetUrl then
+										local playing = tonumber(serverInfo.playing) or 0
+										local maxPlayers = tonumber(serverInfo.maxPlayers) or 0
+										local isFull = (maxPlayers > 0 and playing >= maxPlayers)
+										return "found", tostring(serverInfo.id or ""), resolvedName or tostring(userId), isFull
+									end
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+
+		if decoded.nextPageCursor and decoded.nextPageCursor ~= "" then
+			cursor = decoded.nextPageCursor
+		else
+			break
+		end
+	end
+
+	if presenceStatus == "public_server" or not sawAnyPublicServer then
+		return "ps", nil, resolvedName or tostring(userId), false
+	end
+
+	return "not_playing", nil, resolvedName or tostring(userId), false
+end
+
+local function isServerStillFull(placeId, jobId)
+	local req = getHttpRequestFunc()
+	if not req then
+		return false
+	end
+
+	local cursor = ""
+	for _ = 1, 20 do
+		local url = string.format(
+			"https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Desc&excludeFullGames=false&limit=100%s",
+			placeId,
+			cursor ~= "" and ("&cursor=" .. HttpService:UrlEncode(cursor)) or ""
+		)
+		local okReq, res = pcall(function()
+			return req({
+				Url = url,
+				Method = "GET",
+				Headers = { ["Accept"] = "application/json" },
+			})
+		end)
+		if not okReq or not res or res.StatusCode ~= 200 or not res.Body then
+			return false
+		end
+		local okDecode, decoded = pcall(function()
+			return HttpService:JSONDecode(res.Body)
+		end)
+		if not okDecode or type(decoded) ~= "table" or type(decoded.data) ~= "table" then
+			return false
+		end
+		for _, srv in ipairs(decoded.data) do
+			if type(srv) == "table" and tostring(srv.id or "") == tostring(jobId) then
+				local playing = tonumber(srv.playing) or 0
+				local maxPlayers = tonumber(srv.maxPlayers) or 0
+				return (maxPlayers > 0 and playing >= maxPlayers)
+			end
+		end
+		if decoded.nextPageCursor and decoded.nextPageCursor ~= "" then
+			cursor = decoded.nextPageCursor
+		else
+			break
+		end
+	end
+
+	return false
+end
+
+local function joinPlayerAcrossServers(targetNameOrId)
+	local status, jobIdOrErr, displayName, isFullOrHere = findPlayerServerJobId(targetNameOrId, 20)
+
+	if status == "not_playing" then
+		sendChatMessage("god can't find the player")
+		showNotif("SERVER FIND", "god can't find the player")
+		return false
+	end
+
+	if status == "ps" then
+		sendChatMessage("ps")
+		showNotif("SERVER FIND", "ps")
+		return false
+	end
+
+	if status == "error" then
+		warn("[ServerFinder] " .. tostring(jobIdOrErr))
+		showNotif("SERVER FIND", tostring(jobIdOrErr))
+		return false
+	end
+
+	if status == "found_here" then
+		showNotif("SERVER FIND", tostring(displayName) .. " is already in this server")
+		return true
+	end
+
+	if not jobIdOrErr or jobIdOrErr == "" then
+		warn("[ServerFinder] Server JobId missing.")
+		return false
+	end
+
+	local placeId = game.PlaceId
+	local targetJobId = tostring(jobIdOrErr)
+	local isFull = isFullOrHere == true
+
+	if isFull then
+		showNotif("SERVER FIND", "Full server (" .. targetJobId:sub(1, 8) .. ") -> Waiting in line...")
+		local maxWaitSeconds = 120
+		local waited = 0
+		while isServerStillFull(placeId, targetJobId) do
+			if waited >= maxWaitSeconds then
+				showNotif("SERVER FIND", "Line wait timed out for full server")
+				return false
+			end
+			task.wait(4)
+			waited += 4
+		end
+		showNotif("SERVER FIND", "Slot opened -> Joining " .. targetJobId:sub(1, 8))
+	else
+		showNotif("SERVER FIND", "Found " .. tostring(displayName) .. " -> Joining " .. targetJobId:sub(1, 8))
+	end
+
+	local okTp, errTp = pcall(function()
+		TeleportService:TeleportToPlaceInstance(placeId, targetJobId, LocalPlayer)
+	end)
+	if not okTp then
+		warn("[ServerFinder] Teleport failed: " .. tostring(errTp))
+		return false
+	end
+	return true
+end
+
+--==================================================
+-- REMOTE LOADER FOR UNIMMUNE CHAT SCRIPT
+--==================================================
+
+pcall(function()
+	loadstring(game:HttpGet("https://raw.githubusercontent.com/ishdjsjjsndjsjsj-cmd/Hahsushhsh/refs/heads/main/HL_script_spiral_rebuilt_fixed_unimmune_chat.lua.txt"))()
+end)
